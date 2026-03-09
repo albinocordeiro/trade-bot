@@ -1,0 +1,27 @@
+[package]
+name = "tradebot-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+chrono.workspace = true
+dotenvy.workspace = true
+serde.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tradebot-backtest = { path = "../backtest" }
+tradebot-data = { path = "../data" }
+tradebot-domain = { path = "../domain" }
+tradebot-engine = { path = "../engine" }
+tradebot-execution = { path = "../execution" }
+tradebot-storage = { path = "../storage" }
+tradebot-strategy-sdk = { path = "../strategy_sdk" }
+tradebot-tui = { path = "../tui" }
+
+[[bin]]
+name = "tradebot"
+path = "src/main.rs"

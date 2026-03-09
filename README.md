@@ -99,4 +99,3 @@ cargo test --all
 
 - The real Databento importer uses the official Historical API endpoint at `https://hist.databento.com/v0/timeseries.get_range`.
 - Phase 1 import supports `ohlcv-1m` only. Five-minute bars can still be derived later inside the engine or an aggregation pass.
-# trade-bot

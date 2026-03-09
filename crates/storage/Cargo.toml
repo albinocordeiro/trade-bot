@@ -1,0 +1,13 @@
+[package]
+name = "tradebot-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+tradebot-backtest = { path = "../backtest" }
+tradebot-domain = { path = "../domain" }
+tradebot-engine = { path = "../engine" }

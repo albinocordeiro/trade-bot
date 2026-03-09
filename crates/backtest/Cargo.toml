@@ -1,0 +1,13 @@
+[package]
+name = "tradebot-backtest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+tradebot-domain = { path = "../domain" }
+tradebot-engine = { path = "../engine" }
+tradebot-execution = { path = "../execution" }
+tradebot-strategy-sdk = { path = "../strategy_sdk" }

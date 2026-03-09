@@ -1,0 +1,15 @@
+[package]
+name = "tradebot-execution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tradebot-domain = { path = "../domain" }
+tradebot-engine = { path = "../engine" }
+uuid.workspace = true

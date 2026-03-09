@@ -1,0 +1,9 @@
+[package]
+name = "tradebot-strategy-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tradebot-domain = { path = "../domain" }
+

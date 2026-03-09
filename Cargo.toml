@@ -1,0 +1,36 @@
+[workspace]
+members = [
+    "crates/app",
+    "crates/backtest",
+    "crates/data",
+    "crates/domain",
+    "crates/engine",
+    "crates/execution",
+    "crates/storage",
+    "crates/strategy_sdk",
+    "crates/tui",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+anyhow = "1.0.98"
+chrono = { version = "0.4.40", features = ["serde"] }
+clap = { version = "4.5.34", features = ["derive"] }
+crossterm = "0.28.1"
+csv = "1.4.0"
+dotenvy = "0.15.7"
+reqwest = { version = "0.12.15", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.34.0", features = ["bundled", "chrono"] }
+ratatui = { version = "=0.26.3", default-features = false, features = ["crossterm"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+thiserror = "2.0.12"
+toml = "0.8.22"
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
+uuid = { version = "1.16.0", features = ["serde", "v4"] }
