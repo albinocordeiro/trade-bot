@@ -47,12 +47,18 @@ impl ExecutionReport {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ExecutionContext<'a> {
+    pub trigger_bar: &'a Bar,
+    pub context_bars: &'a [Bar],
+    pub risk_snapshot: &'a RiskSnapshot,
+}
+
 pub trait ExecutionSink {
     fn execute(
         &mut self,
         recommendation: &TradeRecommendation,
-        trigger_bar: &Bar,
-        risk_snapshot: &RiskSnapshot,
+        context: ExecutionContext<'_>,
     ) -> Result<ExecutionReport>;
 }
 

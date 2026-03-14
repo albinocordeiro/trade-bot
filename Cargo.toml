@@ -24,7 +24,7 @@ clap = { version = "4.5.34", features = ["derive"] }
 crossterm = "0.28.1"
 csv = "1.4.0"
 dotenvy = "0.15.7"
-reqwest = { version = "0.12.15", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest = { version = "0.12.15", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 rusqlite = { version = "0.34.0", features = ["bundled", "chrono"] }
 ratatui = { version = "=0.26.3", default-features = false, features = ["crossterm"] }
 serde = { version = "1.0.219", features = ["derive"] }
@@ -34,3 +34,5 @@ toml = "0.8.22"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
 uuid = { version = "1.16.0", features = ["serde", "v4"] }
+font8x8 = "0.3.1"
+image = "0.25.9"

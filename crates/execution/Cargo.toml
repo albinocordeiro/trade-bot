@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+font8x8.workspace = true
+image.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

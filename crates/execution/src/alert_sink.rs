@@ -1,9 +1,13 @@
-use crate::senders::{RecordingNotificationSender, TelegramSender, TwilioSmsSender};
+use crate::{
+    senders::{RecordingNotificationSender, TelegramSender, TwilioSmsSender},
+    signal_card::{SignalCardSpec, render_signal_card_png},
+    signal_message::{SignalPresentation, build_signal_presentation},
+};
 use anyhow::Result;
 use tradebot_domain::{
-    Bar, DeliveryChannel, NotificationMessage, RiskSnapshot, TradeRecommendation,
+    DeliveryChannel, NotificationMedia, NotificationMessage, TradeRecommendation,
 };
-use tradebot_engine::{ExecutionReport, ExecutionSink, NotificationSender};
+use tradebot_engine::{ExecutionContext, ExecutionReport, ExecutionSink, NotificationSender};
 
 pub struct AlertExecutionSink {
     telegram: Option<Box<dyn NotificationSender>>,
@@ -33,51 +37,54 @@ impl AlertExecutionSink {
         Self { telegram, sms }
     }
 
-    fn render_message(
+    // Build the customer-facing copy once so every delivery channel stays consistent.
+    fn build_message(
         recommendation: &TradeRecommendation,
-        risk_snapshot: &RiskSnapshot,
+        context: ExecutionContext<'_>,
         channel: DeliveryChannel,
+        presentation: &SignalPresentation,
+        notes: &mut Vec<String>,
     ) -> NotificationMessage {
-        let subject = format!(
-            "{} {} {}",
-            recommendation.signal.strategy_name,
-            recommendation.tradable_contract,
-            match recommendation.signal.side {
-                tradebot_domain::SignalSide::Long => "LONG",
-                tradebot_domain::SignalSide::Short => "SHORT",
+        let media = if channel == DeliveryChannel::Telegram {
+            match render_signal_card_png(&SignalCardSpec {
+                title: &presentation.title,
+                eyebrow: &presentation.eyebrow,
+                summary: &presentation.summary,
+                metric_line: &presentation.metric_line,
+                footer: &presentation.footer,
+                side: recommendation.signal.side,
+                entry_reference: recommendation.entry_reference,
+                stop_loss: recommendation.stop_loss,
+                take_profit: recommendation.take_profit,
+                bars: context.context_bars,
+            }) {
+                Ok(bytes) => Some(NotificationMedia {
+                    filename: format!(
+                        "{}-{}.png",
+                        recommendation.tradable_contract.to_string().to_ascii_lowercase(),
+                        recommendation.signal.generated_at.format("%Y%m%dT%H%M%SZ")
+                    ),
+                    content_type: "image/png".to_string(),
+                    bytes,
+                }),
+                Err(error) => {
+                    notes.push(format!("signal card rendering fell back to text: {error}"));
+                    None
+                }
             }
-        );
+        } else {
+            None
+        };
 
-        let body = format!(
-            concat!(
-                "Contract: {}\n",
-                "Bias: {:?}\n",
-                "Entry: {:.2}\n",
-                "Stop: {}\n",
-                "Target: {}\n",
-                "Confidence: {:.2}\n",
-                "Manual Ack: {}\n",
-                "Remaining Loss Buffer: {:.2}\n",
-                "Rationale: {}"
+        NotificationMessage {
+            channel,
+            subject: presentation.title.clone(),
+            body: presentation.body_text(),
+            media,
+            signal_card: Some(
+                presentation.to_signal_card_payload(recommendation, context.context_bars),
             ),
-            recommendation.tradable_contract,
-            recommendation.signal.side,
-            recommendation.entry_reference,
-            recommendation
-                .stop_loss
-                .map(|value| format!("{value:.2}"))
-                .unwrap_or_else(|| "n/a".to_string()),
-            recommendation
-                .take_profit
-                .map(|value| format!("{value:.2}"))
-                .unwrap_or_else(|| "n/a".to_string()),
-            recommendation.signal.confidence,
-            recommendation.manual_ack_required,
-            risk_snapshot.remaining_loss_buffer,
-            recommendation.signal.rationale,
-        );
-
-        NotificationMessage { channel, subject, body }
+        }
     }
 }
 
@@ -85,14 +92,18 @@ impl ExecutionSink for AlertExecutionSink {
     fn execute(
         &mut self,
         recommendation: &TradeRecommendation,
-        _trigger_bar: &Bar,
-        risk_snapshot: &RiskSnapshot,
+        context: ExecutionContext<'_>,
     ) -> Result<ExecutionReport> {
+        let presentation =
+            build_signal_presentation(recommendation, context.trigger_bar, context.risk_snapshot);
         let mut notification_messages = Vec::new();
         let mut notifications = Vec::new();
+        let mut notes = vec!["recommendation delivered".to_string()];
 
+        // Render channel payloads as late as possible so transport-specific fallbacks stay local.
         for channel in &recommendation.channels {
-            let message = Self::render_message(recommendation, risk_snapshot, *channel);
+            let message =
+                Self::build_message(recommendation, context, *channel, &presentation, &mut notes);
             notification_messages.push(message.clone());
             let receipt = match channel {
                 DeliveryChannel::Telegram => {
@@ -112,7 +123,7 @@ impl ExecutionSink for AlertExecutionSink {
             order_intents: Vec::new(),
             notification_messages,
             notifications,
-            notes: vec!["recommendation delivered".to_string()],
+            notes,
         })
     }
 }
@@ -125,22 +136,25 @@ mod tests {
         Bar, ContractId, ContractMonth, ContractRoot, DeliveryChannel, InstrumentId,
         PropRuleSettings, RiskSnapshot, Signal, SignalSide, Timeframe, TradeRecommendation,
     };
-    use tradebot_engine::ExecutionSink;
+    use tradebot_engine::{ExecutionContext, ExecutionSink};
 
     #[test]
-    fn records_notification_receipts() {
+    fn records_notification_receipts_and_card_payload() {
         let mut sink = AlertExecutionSink::recording();
-        let bar = Bar {
-            instrument: InstrumentId::Continuous(ContractRoot::Mes),
-            root: ContractRoot::Mes,
-            timeframe: Timeframe::OneMinute,
-            timestamp: Utc.with_ymd_and_hms(2026, 3, 9, 14, 0, 0).unwrap(),
-            open: 100.0,
-            high: 101.0,
-            low: 99.0,
-            close: 100.0,
-            volume: 100,
-        };
+        let bars = (0..8)
+            .map(|offset| Bar {
+                instrument: InstrumentId::Continuous(ContractRoot::Mes),
+                root: ContractRoot::Mes,
+                timeframe: Timeframe::OneMinute,
+                timestamp: Utc.with_ymd_and_hms(2026, 3, 9, 14, offset, 0).unwrap(),
+                open: 100.0 + offset as f64,
+                high: 101.0 + offset as f64,
+                low: 99.0 + offset as f64,
+                close: 100.5 + offset as f64,
+                volume: 100,
+            })
+            .collect::<Vec<_>>();
+        let bar = bars.last().cloned().unwrap();
         let recommendation = TradeRecommendation {
             signal: Signal {
                 strategy_name: "ma".into(),
@@ -161,10 +175,21 @@ mod tests {
             manual_ack_required: true,
             channels: vec![DeliveryChannel::Telegram, DeliveryChannel::Sms],
         };
-        let report = sink.execute(&recommendation, &bar, &RiskSnapshot::flat(2, 500.0)).unwrap();
+        let report = sink
+            .execute(
+                &recommendation,
+                ExecutionContext {
+                    trigger_bar: &bar,
+                    context_bars: &bars,
+                    risk_snapshot: &RiskSnapshot::flat(2, 500.0),
+                },
+            )
+            .unwrap();
 
         assert_eq!(report.notifications.len(), 2);
         assert_eq!(report.notification_messages.len(), 2);
+        assert!(report.notification_messages[0].media.is_some());
+        assert!(report.notification_messages[1].media.is_none());
         assert_eq!(
             PropRuleSettings {
                 max_contracts: 2,

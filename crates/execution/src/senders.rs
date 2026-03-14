@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use chrono::Utc;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, multipart};
 use serde::Serialize;
 use tradebot_domain::{DeliveryChannel, NotificationMessage, NotificationReceipt};
 use tradebot_engine::NotificationSender;
@@ -35,21 +35,11 @@ impl TelegramSender {
     pub fn new(bot_token: impl Into<String>, chat_id: impl Into<String>) -> Self {
         Self { bot_token: bot_token.into(), chat_id: chat_id.into(), client: Client::new() }
     }
-}
 
-#[derive(Serialize)]
-struct TelegramRequest<'a> {
-    chat_id: &'a str,
-    text: &'a str,
-}
-
-impl NotificationSender for TelegramSender {
-    fn send(&self, message: &NotificationMessage) -> Result<NotificationReceipt> {
+    fn send_text(&self, message: &NotificationMessage) -> Result<NotificationReceipt> {
         let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
-        let payload = TelegramRequest {
-            chat_id: &self.chat_id,
-            text: &format!("{}\n\n{}", message.subject, message.body),
-        };
+        let payload =
+            TelegramTextRequest { chat_id: self.chat_id.clone(), text: telegram_caption(message) };
 
         let response = self.client.post(url).json(&payload).send()?;
         if !response.status().is_success() {
@@ -61,6 +51,49 @@ impl NotificationSender for TelegramSender {
             provider_message_id: None,
             delivered_at: Utc::now(),
         })
+    }
+
+    fn send_photo(&self, message: &NotificationMessage) -> Result<NotificationReceipt> {
+        let media = message
+            .media
+            .as_ref()
+            .ok_or_else(|| anyhow!("telegram photo delivery requires media bytes"))?;
+        let url = format!("https://api.telegram.org/bot{}/sendPhoto", self.bot_token);
+        let form = multipart::Form::new()
+            .text("chat_id", self.chat_id.clone())
+            .text("caption", telegram_caption(message))
+            .part(
+                "photo",
+                multipart::Part::bytes(media.bytes.clone())
+                    .file_name(media.filename.clone())
+                    .mime_str(&media.content_type)?,
+            );
+
+        let response = self.client.post(url).multipart(form).send()?;
+        if !response.status().is_success() {
+            return Err(anyhow!(
+                "telegram photo delivery failed with status {}",
+                response.status()
+            ));
+        }
+
+        Ok(NotificationReceipt {
+            channel: DeliveryChannel::Telegram,
+            provider_message_id: None,
+            delivered_at: Utc::now(),
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct TelegramTextRequest {
+    chat_id: String,
+    text: String,
+}
+
+impl NotificationSender for TelegramSender {
+    fn send(&self, message: &NotificationMessage) -> Result<NotificationReceipt> {
+        if message.media.is_some() { self.send_photo(message) } else { self.send_text(message) }
     }
 }
 
@@ -95,8 +128,7 @@ impl NotificationSender for TwilioSmsSender {
             "https://api.twilio.com/2010-04-01/Accounts/{}/Messages.json",
             self.account_sid
         );
-        let body = format!("{}\n\n{}", message.subject, message.body);
-
+        let body = sms_body(message);
         let response = self
             .client
             .post(url)
@@ -118,4 +150,12 @@ impl NotificationSender for TwilioSmsSender {
             delivered_at: Utc::now(),
         })
     }
+}
+
+fn telegram_caption(message: &NotificationMessage) -> String {
+    format!("{}\n\n{}", message.subject, message.body)
+}
+
+fn sms_body(message: &NotificationMessage) -> String {
+    format!("{}\n\n{}", message.subject, message.body)
 }

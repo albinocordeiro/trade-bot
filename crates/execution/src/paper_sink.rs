@@ -1,10 +1,10 @@
 use anyhow::Result;
 use chrono::Utc;
 use tradebot_domain::{
-    Bar, ContractSpec, OrderIntent, OrderSide, OrderType, PaperPosition, PositionSide,
-    RiskSnapshot, SignalSide, TradeRecommendation,
+    Bar, ContractSpec, OrderIntent, OrderSide, OrderType, PaperPosition, PositionSide, SignalSide,
+    TradeRecommendation,
 };
-use tradebot_engine::{ExecutionReport, ExecutionSink};
+use tradebot_engine::{ExecutionContext, ExecutionReport, ExecutionSink};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,9 +118,9 @@ impl ExecutionSink for SimulatedExecutionSink {
     fn execute(
         &mut self,
         recommendation: &TradeRecommendation,
-        trigger_bar: &Bar,
-        _risk_snapshot: &RiskSnapshot,
+        context: ExecutionContext<'_>,
     ) -> Result<ExecutionReport> {
+        let trigger_bar = context.trigger_bar;
         let order = Self::build_order(recommendation);
         let mut notes = Vec::new();
 
@@ -165,7 +165,7 @@ mod tests {
         Bar, ContractId, ContractMonth, ContractRoot, InstrumentId, RiskSnapshot, Signal,
         SignalSide, Timeframe, TradeRecommendation,
     };
-    use tradebot_engine::ExecutionSink;
+    use tradebot_engine::{ExecutionContext, ExecutionSink};
 
     #[test]
     fn reverses_position_and_realizes_pnl() {
@@ -202,7 +202,15 @@ mod tests {
             manual_ack_required: true,
             channels: Vec::new(),
         };
-        sink.execute(&long, &entry_bar, &RiskSnapshot::flat(2, 500.0)).unwrap();
+        sink.execute(
+            &long,
+            ExecutionContext {
+                trigger_bar: &entry_bar,
+                context_bars: std::slice::from_ref(&entry_bar),
+                risk_snapshot: &RiskSnapshot::flat(2, 500.0),
+            },
+        )
+        .unwrap();
 
         let exit_bar = Bar {
             close: 5002.0,
@@ -218,7 +226,15 @@ mod tests {
             entry_reference: 5002.0,
             ..long.clone()
         };
-        sink.execute(&short, &exit_bar, &RiskSnapshot::flat(2, 500.0)).unwrap();
+        sink.execute(
+            &short,
+            ExecutionContext {
+                trigger_bar: &exit_bar,
+                context_bars: std::slice::from_ref(&exit_bar),
+                risk_snapshot: &RiskSnapshot::flat(2, 500.0),
+            },
+        )
+        .unwrap();
 
         assert_eq!(sink.snapshot().trades_executed, 1);
         assert_eq!(sink.snapshot().realized_pnl, 10.0);

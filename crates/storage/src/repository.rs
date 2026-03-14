@@ -4,7 +4,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use tradebot_backtest::BacktestReport;
 use tradebot_domain::{
-    Bar, ContractRoot, InstrumentId, NotificationMessage, NotificationReceipt, Timeframe,
+    Bar, ContractRoot, InstrumentId, NotificationMessage, NotificationReceipt, SignalCardPayload,
+    Timeframe,
 };
 use tradebot_engine::{HistoricalDataRequest, HistoricalDataSource};
 
@@ -20,8 +21,16 @@ pub struct StoredRunSummary {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OperatorSnapshot {
     pub last_run: Option<StoredRunSummary>,
-    pub latest_notifications: Vec<String>,
+    pub signal_cards: Vec<StoredSignalCard>,
     pub stored_market_events: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredSignalCard {
+    pub recorded_at: String,
+    pub channel: String,
+    pub status: String,
+    pub card: SignalCardPayload,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -247,8 +256,10 @@ impl SqliteRepository {
     ) -> Result<()> {
         self.connection.execute(
             r#"
-            INSERT INTO notifications (recorded_at, channel, subject, body, status, provider_message_id)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO notifications (
+                recorded_at, channel, subject, body, status, provider_message_id, signal_card_payload
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             "#,
             params![
                 Utc::now().to_rfc3339(),
@@ -257,6 +268,11 @@ impl SqliteRepository {
                 message.body,
                 status,
                 receipt.and_then(|receipt| receipt.provider_message_id.clone()),
+                message
+                    .signal_card
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
             ],
         )?;
 
@@ -286,21 +302,31 @@ impl SqliteRepository {
             )
             .ok();
 
-        let latest_notifications = {
+        let signal_cards = {
             let mut statement = self.connection.prepare(
                 r#"
-                SELECT channel, subject, status
+                SELECT recorded_at, channel, status, signal_card_payload
                 FROM notifications
+                WHERE signal_card_payload IS NOT NULL
                 ORDER BY id DESC
                 LIMIT 5
                 "#,
             )?;
             statement
                 .query_map([], |row| {
-                    let channel: String = row.get(0)?;
-                    let subject: String = row.get(1)?;
+                    let recorded_at: String = row.get(0)?;
+                    let channel: String = row.get(1)?;
                     let status: String = row.get(2)?;
-                    Ok(format!("{channel}: {subject} [{status}]"))
+                    let payload: String = row.get(3)?;
+                    let card =
+                        serde_json::from_str::<SignalCardPayload>(&payload).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                3,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                    Ok(StoredSignalCard { recorded_at, channel, status, card })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?
         };
@@ -310,7 +336,7 @@ impl SqliteRepository {
                 .query_row("SELECT COUNT(*) FROM market_events", [], |row| row.get::<_, i64>(0))?
                 as usize;
 
-        Ok(OperatorSnapshot { last_run, latest_notifications, stored_market_events })
+        Ok(OperatorSnapshot { last_run, signal_cards, stored_market_events })
     }
 
     fn init(&self) -> Result<()> {
@@ -348,7 +374,8 @@ impl SqliteRepository {
                 subject TEXT NOT NULL,
                 body TEXT NOT NULL,
                 status TEXT NOT NULL,
-                provider_message_id TEXT
+                provider_message_id TEXT,
+                signal_card_payload TEXT
             );
 
             CREATE TABLE IF NOT EXISTS market_events (
@@ -374,6 +401,7 @@ impl SqliteRepository {
         self.ensure_market_event_column("normalized_high", "REAL NOT NULL DEFAULT 0.0")?;
         self.ensure_market_event_column("normalized_low", "REAL NOT NULL DEFAULT 0.0")?;
         self.ensure_market_event_column("normalized_volume", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_notification_column("signal_card_payload", "TEXT")?;
         self.connection.execute(
             r#"
             CREATE UNIQUE INDEX IF NOT EXISTS idx_market_events_dedupe
@@ -404,6 +432,26 @@ impl SqliteRepository {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(columns.iter().any(|column| column == column_name))
     }
+
+    fn ensure_notification_column(&self, column_name: &str, sql_fragment: &str) -> Result<()> {
+        if self.notification_has_column(column_name)? {
+            return Ok(());
+        }
+
+        self.connection.execute(
+            &format!("ALTER TABLE notifications ADD COLUMN {column_name} {sql_fragment}"),
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn notification_has_column(&self, column_name: &str) -> Result<bool> {
+        let mut statement = self.connection.prepare("PRAGMA table_info(notifications)")?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(columns.iter().any(|column| column == column_name))
+    }
 }
 
 fn to_sql_error(error: chrono::ParseError) -> rusqlite::Error {
@@ -417,8 +465,8 @@ mod tests {
     use tradebot_backtest::{BacktestMetrics, BacktestReport, ExecutedRecommendation};
     use tradebot_domain::{
         Bar, ContractId, ContractMonth, ContractRoot, DeliveryChannel, InstrumentId,
-        NotificationMessage, NotificationReceipt, PositionSide, RiskSnapshot, SignalSide,
-        Timeframe,
+        NotificationMessage, NotificationReceipt, PositionSide, RiskSnapshot, SignalCardPayload,
+        SignalSide, Timeframe,
     };
 
     #[test]
@@ -485,6 +533,8 @@ mod tests {
                     channel: DeliveryChannel::Telegram,
                     subject: "signal".into(),
                     body: "body".into(),
+                    media: None,
+                    signal_card: None,
                 },
                 Some(&NotificationReceipt {
                     channel: DeliveryChannel::Telegram,
@@ -499,7 +549,58 @@ mod tests {
 
         assert_eq!(snapshot.stored_market_events, 1);
         assert!(snapshot.last_run.is_some());
-        assert_eq!(snapshot.latest_notifications.len(), 1);
+        assert!(snapshot.signal_cards.is_empty());
+    }
+
+    #[test]
+    fn stores_signal_card_feed_items() {
+        let repository = SqliteRepository::new(":memory:").unwrap();
+        let bar = Bar {
+            instrument: InstrumentId::Continuous(ContractRoot::Mes),
+            root: ContractRoot::Mes,
+            timeframe: Timeframe::OneMinute,
+            timestamp: Utc.with_ymd_and_hms(2026, 3, 9, 14, 0, 0).unwrap(),
+            open: 5000.0,
+            high: 5002.0,
+            low: 4999.0,
+            close: 5001.0,
+            volume: 42,
+        };
+
+        repository
+            .record_notification(
+                &NotificationMessage {
+                    channel: DeliveryChannel::Telegram,
+                    subject: "MESH26 1m Bullish Setup".into(),
+                    body: "summary".into(),
+                    media: None,
+                    signal_card: Some(SignalCardPayload {
+                        title: "MESH26 1m Bullish Setup".into(),
+                        eyebrow: "Micro E-mini S&P 500 | Moving Average Crossover".into(),
+                        summary: "Summary".into(),
+                        metric_line: "Entry 5001.00 | Stop 4995.00 | Target 5012.00".into(),
+                        footer: "2026-03-09 14:00 UTC | Manual ack required | Volume 42".into(),
+                        side: SignalSide::Long,
+                        entry_reference: 5001.0,
+                        stop_loss: Some(4995.0),
+                        take_profit: Some(5012.0),
+                        context_bars: vec![bar.clone()],
+                    }),
+                },
+                Some(&NotificationReceipt {
+                    channel: DeliveryChannel::Telegram,
+                    provider_message_id: Some("1".into()),
+                    delivered_at: bar.timestamp,
+                }),
+                "delivered",
+            )
+            .unwrap();
+
+        let snapshot = repository.load_operator_snapshot().unwrap();
+
+        assert_eq!(snapshot.signal_cards.len(), 1);
+        assert_eq!(snapshot.signal_cards[0].card.title, "MESH26 1m Bullish Setup");
+        assert_eq!(snapshot.signal_cards[0].card.context_bars, vec![bar]);
     }
 
     #[test]

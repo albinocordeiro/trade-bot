@@ -1,0 +1,22 @@
+[storage]
+database_path = "tradebot.sqlite"
+
+[market_data]
+preferred_source = "databento_historical"
+
+[databento]
+dataset = "GLBX.MDP3"
+mes_continuous_symbol = "MES.c.0"
+mnq_continuous_symbol = "MNQ.c.0"
+
+[strategy]
+# Keep the roll policy stable while using a more realistic 1m crossover baseline.
+roll_days_before_expiry = 8
+short_window = 9
+long_window = 21
+
+[risk]
+max_contracts = 1
+daily_loss_limit = 500.0
+flatten_deadline_utc = "20:00:00"
+manual_ack_required = true

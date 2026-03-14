@@ -1,6 +1,6 @@
 use crate::{
     QuarterlyRollPolicy,
-    ports::{ExecutionReport, ExecutionSink, PropRuleGuard, SignalDecision},
+    ports::{ExecutionContext, ExecutionReport, ExecutionSink, PropRuleGuard, SignalDecision},
 };
 use anyhow::Result;
 use tradebot_domain::{Bar, DeliveryChannel, RiskSnapshot, TradeRecommendation};
@@ -22,6 +22,7 @@ impl SignalPipeline {
         guard: &G,
         execution_sink: &mut E,
         bar: &Bar,
+        context_bars: &[Bar],
         current_position: i32,
         risk_snapshot: RiskSnapshot,
         channels: Vec<DeliveryChannel>,
@@ -57,7 +58,14 @@ impl SignalPipeline {
 
         let guard_decision = guard.evaluate(&recommendation, bar, &context.risk_snapshot);
         let execution_report = if guard_decision.allowed {
-            execution_sink.execute(&recommendation, bar, &context.risk_snapshot)?
+            execution_sink.execute(
+                &recommendation,
+                ExecutionContext {
+                    trigger_bar: bar,
+                    context_bars,
+                    risk_snapshot: &context.risk_snapshot,
+                },
+            )?
         } else {
             ExecutionReport::idle(guard_decision.reasons.join(", "))
         };

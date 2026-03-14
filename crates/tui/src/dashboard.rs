@@ -1,3 +1,4 @@
+use crate::signal_feed::{draw_signal_feed, max_visible_cards};
 use anyhow::Result;
 use crossterm::{
     event::{self, Event, KeyCode},
@@ -7,7 +8,7 @@ use crossterm::{
 use ratatui::{
     layout::{Constraint, Direction, Layout},
     prelude::{Backend, CrosstermBackend, Terminal},
-    style::{Color, Style, Stylize},
+    style::Stylize,
     text::{Line, Text},
     widgets::{Block, Borders, Paragraph},
 };
@@ -30,13 +31,22 @@ pub fn run_dashboard(snapshot: &OperatorSnapshot) -> Result<()> {
 }
 
 fn run_loop<B: Backend>(terminal: &mut Terminal<B>, snapshot: &OperatorSnapshot) -> Result<()> {
+    let mut feed_offset = 0usize;
+
     loop {
-        terminal.draw(|frame| draw_dashboard(frame, snapshot))?;
+        terminal.draw(|frame| draw_dashboard(frame, snapshot, &mut feed_offset))?;
 
         if event::poll(Duration::from_millis(250))? {
             if let Event::Key(key) = event::read()? {
-                if key.code == KeyCode::Char('q') {
-                    break;
+                match key.code {
+                    KeyCode::Char('q') => break,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        feed_offset = feed_offset.saturating_add(1);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        feed_offset = feed_offset.saturating_sub(1);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -45,16 +55,26 @@ fn run_loop<B: Backend>(terminal: &mut Terminal<B>, snapshot: &OperatorSnapshot)
     Ok(())
 }
 
-fn draw_dashboard(frame: &mut ratatui::Frame<'_>, snapshot: &OperatorSnapshot) {
+fn draw_dashboard(
+    frame: &mut ratatui::Frame<'_>,
+    snapshot: &OperatorSnapshot,
+    feed_offset: &mut usize,
+) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Length(8), Constraint::Min(8)])
         .split(frame.size());
 
+    let max_offset =
+        snapshot.signal_cards.len().saturating_sub(max_visible_cards(chunks[2]).max(1));
+    *feed_offset = (*feed_offset).min(max_offset);
+
     let title = Paragraph::new(Text::from(vec![Line::from(vec![
         "Trade Bot Operator Console".bold().yellow(),
         "  ".into(),
-        "Press q to quit".gray(),
+        "q quit".gray(),
+        "  ".into(),
+        "j/k scroll cards".gray(),
     ])]))
     .block(Block::default().borders(Borders::ALL).title("Status"));
     frame.render_widget(title, chunks[0]);
@@ -75,13 +95,5 @@ fn draw_dashboard(frame: &mut ratatui::Frame<'_>, snapshot: &OperatorSnapshot) {
         .block(Block::default().borders(Borders::ALL).title("Latest Backtest"));
     frame.render_widget(run_panel, chunks[1]);
 
-    let notifications = if snapshot.latest_notifications.is_empty() {
-        vec![Line::from("No notifications recorded yet.")]
-    } else {
-        snapshot.latest_notifications.iter().map(|message| Line::from(message.clone())).collect()
-    };
-    let notifications_panel = Paragraph::new(Text::from(notifications))
-        .style(Style::default().fg(Color::Cyan))
-        .block(Block::default().borders(Borders::ALL).title("Notification Log"));
-    frame.render_widget(notifications_panel, chunks[2]);
+    draw_signal_feed(frame, chunks[2], snapshot, *feed_offset);
 }

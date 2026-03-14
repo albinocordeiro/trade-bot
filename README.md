@@ -20,11 +20,13 @@ but returns a clear not-implemented error.
 
 ## Configuration
 
-Copy or adapt [`tradebot.toml.example`](/Users/albinocordeiro/Code/trade_bot/tradebot.toml.example) into `tradebot.toml`
+Copy or adapt [`tradebot.toml.example`](/Users/albinocordeiro/Code/trade-bot/tradebot.toml.example) into `tradebot.toml`
 to override defaults.
 
-Copy [`.env.example`](/Users/albinocordeiro/Code/trade_bot/.env.example) to `.env` to organize runtime secrets and optional logging overrides.
+Copy [`.env.example`](/Users/albinocordeiro/Code/trade-bot/.env.example) to `.env` to organize runtime secrets and optional logging overrides.
 The app loads `.env` automatically at startup.
+
+For a full phase-1 operator onboarding list, see [MANUAL_SETUP_CHECKLIST.md](/Users/albinocordeiro/Code/trade-bot/MANUAL_SETUP_CHECKLIST.md).
 
 Required for real Databento imports:
 
@@ -41,13 +43,45 @@ DATABENTO_API_KEY=your_api_key
 
 ## Commands
 
+If you have [`just`](https://github.com/casey/just) installed, the repo now includes a [`justfile`](/Users/albinocordeiro/Code/trade_bot/justfile) so you can use short commands instead of memorizing the raw `cargo` invocations.
+
+List available shortcuts:
+
+```bash
+just
+```
+
+Run the workspace tests:
+
+```bash
+just test
+```
+
+Exercise the signal-card renderer test:
+
+```bash
+just test-card
+```
+
 Run the end-to-end demo:
+
+```bash
+just demo
+```
+
+Equivalent raw command:
 
 ```bash
 cargo run -p tradebot-app -- --database /tmp/tradebot.sqlite demo
 ```
 
 Import real Databento bars into SQLite:
+
+```bash
+just import-databento 2026-03-09T14:00:00Z 2026-03-09T15:00:00Z
+```
+
+Equivalent raw command:
 
 ```bash
 cargo run -p tradebot-app -- \
@@ -62,10 +96,22 @@ cargo run -p tradebot-app -- \
 Run a backtest from stored SQLite market data:
 
 ```bash
+just backtest
+```
+
+Equivalent raw command:
+
+```bash
 cargo run -p tradebot-app -- --config tradebot.toml backtest --root mes
 ```
 
 Run signal replay from stored SQLite market data:
+
+```bash
+just signals
+```
+
+Equivalent raw command:
 
 ```bash
 cargo run -p tradebot-app -- --config tradebot.toml signals --root mes
@@ -74,10 +120,16 @@ cargo run -p tradebot-app -- --config tradebot.toml signals --root mes
 Open the operator console against the stored SQLite state:
 
 ```bash
+just tui
+```
+
+Equivalent raw command:
+
+```bash
 cargo run -p tradebot-app -- --database /tmp/tradebot.sqlite tui
 ```
 
-Run the workspace tests:
+Run the workspace tests without `just`:
 
 ```bash
 cargo test --all

@@ -10,7 +10,9 @@ pub use instrument::{
     ContractChain, ContractId, ContractMonth, ContractRoot, ContractSpec, InstrumentId,
 };
 pub use market_data::{Bar, MarketSession, Timeframe};
-pub use notifications::{DeliveryChannel, NotificationMessage, NotificationReceipt};
+pub use notifications::{
+    DeliveryChannel, NotificationMedia, NotificationMessage, NotificationReceipt, SignalCardPayload,
+};
 pub use orders::{OrderIntent, OrderSide, OrderType};
 pub use positions::{PaperPosition, PositionSide};
 pub use risk::{PropRuleSettings, RiskSnapshot};

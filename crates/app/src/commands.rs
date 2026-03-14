@@ -1,19 +1,22 @@
 use crate::{cli::Command, config::AppConfig};
 use anyhow::{Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
-use std::path::PathBuf;
+use std::{collections::VecDeque, path::PathBuf};
 use tradebot_backtest::{BacktestConfig, BacktestReport, BacktestService};
 use tradebot_data::{
     DatabentoHistoricalApi, DatabentoHistoricalSource, DatabentoImportRequest, ImportedBar,
 };
 use tradebot_domain::{ContractRoot, DeliveryChannel, RiskSnapshot, Timeframe};
 use tradebot_engine::{
-    HistoricalDataRequest, QuarterlyRollPolicy, SignalPipeline, StaticPropRuleGuard,
+    HistoricalDataRequest, NotificationSender, QuarterlyRollPolicy, SignalPipeline,
+    StaticPropRuleGuard,
 };
-use tradebot_execution::AlertExecutionSink;
+use tradebot_execution::{AlertExecutionSink, TelegramSender, TwilioSmsSender};
 use tradebot_storage::{SqliteRepository, StoredMarketBar};
 use tradebot_strategy_sdk::MovingAverageCrossoverStrategy;
 use tradebot_tui::run_dashboard;
+
+const SIGNAL_CONTEXT_BARS: usize = 24;
 
 pub fn run(command: Command, config: &AppConfig, repository: &SqliteRepository) -> Result<()> {
     match command {
@@ -178,19 +181,28 @@ fn run_signal_replay(
         config.strategy.short_window,
         config.strategy.long_window,
     );
-    let mut sink = AlertExecutionSink::recording();
+    let mut sink = configured_alert_sink(config);
+    let channels = configured_delivery_channels(config);
+    let mut recent_bars = VecDeque::with_capacity(SIGNAL_CONTEXT_BARS);
     let mut sent = 0usize;
 
     for bar in bars {
+        // Keep a bounded candle window so the delivery layer can show context around the trigger.
+        recent_bars.push_back(bar.clone());
+        if recent_bars.len() > SIGNAL_CONTEXT_BARS {
+            recent_bars.pop_front();
+        }
+        let context_bars = recent_bars.iter().cloned().collect::<Vec<_>>();
         let risk = RiskSnapshot::flat(rules.max_contracts, rules.daily_loss_limit);
         let Some(decision) = pipeline.process_bar(
             &mut strategy,
             &guard,
             &mut sink,
             &bar,
+            &context_bars,
             0,
             risk,
-            vec![DeliveryChannel::Telegram],
+            channels.clone(),
             rules.manual_ack_required,
         )?
         else {
@@ -205,6 +217,55 @@ fn run_signal_replay(
     }
 
     Ok(sent)
+}
+
+fn configured_alert_sink(config: &AppConfig) -> AlertExecutionSink {
+    let telegram_sender = config
+        .secrets
+        .telegram_bot_token
+        .as_deref()
+        .zip(config.secrets.telegram_chat_id.as_deref())
+        .map(|(bot_token, chat_id)| {
+            Box::new(TelegramSender::new(bot_token, chat_id)) as Box<dyn NotificationSender>
+        });
+    let sms_sender = config
+        .secrets
+        .twilio_account_sid
+        .as_deref()
+        .zip(config.secrets.twilio_auth_token.as_deref())
+        .zip(config.secrets.twilio_from_number.as_deref())
+        .zip(config.secrets.twilio_to_number.as_deref())
+        .map(|(((account_sid, auth_token), from_number), to_number)| {
+            Box::new(TwilioSmsSender::new(account_sid, auth_token, from_number, to_number))
+                as Box<dyn NotificationSender>
+        });
+
+    if telegram_sender.is_none() && sms_sender.is_none() {
+        AlertExecutionSink::recording()
+    } else {
+        AlertExecutionSink::with_channels(telegram_sender, sms_sender)
+    }
+}
+
+fn configured_delivery_channels(config: &AppConfig) -> Vec<DeliveryChannel> {
+    let mut channels = Vec::new();
+
+    if config.secrets.telegram_bot_token.is_some() && config.secrets.telegram_chat_id.is_some() {
+        channels.push(DeliveryChannel::Telegram);
+    }
+    if config.secrets.twilio_account_sid.is_some()
+        && config.secrets.twilio_auth_token.is_some()
+        && config.secrets.twilio_from_number.is_some()
+        && config.secrets.twilio_to_number.is_some()
+    {
+        channels.push(DeliveryChannel::Sms);
+    }
+
+    if channels.is_empty() {
+        channels.push(DeliveryChannel::Telegram);
+    }
+
+    channels
 }
 
 fn resolve_request(

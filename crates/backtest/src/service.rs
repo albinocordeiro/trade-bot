@@ -1,5 +1,6 @@
 use crate::{BacktestMetrics, BacktestReport, ExecutedRecommendation};
 use anyhow::Result;
+use std::collections::VecDeque;
 use tradebot_domain::{DeliveryChannel, PropRuleSettings, RiskSnapshot};
 use tradebot_engine::{
     HistoricalDataRequest, HistoricalDataSource, PropRuleGuard, QuarterlyRollPolicy, SignalPipeline,
@@ -17,6 +18,8 @@ pub struct BacktestConfig {
 pub struct BacktestService {
     pipeline: SignalPipeline,
 }
+
+const SIGNAL_CONTEXT_BARS: usize = 24;
 
 impl BacktestService {
     pub fn new(config: &BacktestConfig) -> Self {
@@ -46,8 +49,16 @@ impl BacktestService {
         let mut blocked_signals = 0;
         let mut generated_signals = 0;
         let mut executed_orders = 0;
+        let mut recent_bars = VecDeque::with_capacity(SIGNAL_CONTEXT_BARS);
 
         for bar in &bars {
+            // Retain a small rolling context so the notification layer can render the setup visually.
+            recent_bars.push_back(bar.clone());
+            if recent_bars.len() > SIGNAL_CONTEXT_BARS {
+                recent_bars.pop_front();
+            }
+            let context_bars = recent_bars.iter().cloned().collect::<Vec<_>>();
+
             paper_sink.mark_to_market(bar);
             let state = paper_sink.snapshot();
             let risk_snapshot = build_risk_snapshot(&state, &config.risk_rules);
@@ -59,6 +70,7 @@ impl BacktestService {
                 guard,
                 &mut paper_sink,
                 bar,
+                &context_bars,
                 current_position,
                 risk_snapshot,
                 config.channels.clone(),
