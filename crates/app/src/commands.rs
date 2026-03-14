@@ -2,7 +2,7 @@ use crate::{cli::Command, config::AppConfig};
 use anyhow::{Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
 use std::{collections::VecDeque, path::PathBuf};
-use tradebot_backtest::{BacktestConfig, BacktestReport, BacktestService};
+use tradebot_backtest::{BacktestConfig, BacktestReplay, BacktestReport, BacktestService};
 use tradebot_data::{
     DatabentoHistoricalApi, DatabentoHistoricalSource, DatabentoImportRequest, ImportedBar,
 };
@@ -14,7 +14,7 @@ use tradebot_engine::{
 use tradebot_execution::{AlertExecutionSink, TelegramSender, TwilioSmsSender};
 use tradebot_storage::{SqliteRepository, StoredMarketBar};
 use tradebot_strategy_sdk::MovingAverageCrossoverStrategy;
-use tradebot_tui::run_dashboard;
+use tradebot_tui::{PlaybackSettings, run_replay_dashboard};
 
 const SIGNAL_CONTEXT_BARS: usize = 24;
 
@@ -61,10 +61,16 @@ pub fn run(command: Command, config: &AppConfig, repository: &SqliteRepository) 
             println!("signal replay stored {sent} notifications");
             Ok(())
         }
-        Command::Tui => {
-            let snapshot = repository.load_operator_snapshot()?;
-            run_dashboard(&snapshot)
-        }
+        Command::Tui { root, timeframe, start, end, playback_ms } => run_tui_replay(
+            root.into(),
+            timeframe.into(),
+            start,
+            end,
+            playback_ms,
+            &config.market_data.preferred_source,
+            config,
+            repository,
+        ),
     }
 }
 
@@ -268,6 +274,34 @@ fn configured_delivery_channels(config: &AppConfig) -> Vec<DeliveryChannel> {
     channels
 }
 
+fn run_tui_replay(
+    root: ContractRoot,
+    timeframe: Timeframe,
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
+    playback_ms: u64,
+    source: &str,
+    config: &AppConfig,
+    repository: &SqliteRepository,
+) -> Result<()> {
+    let request = resolve_request(source, root, timeframe, start, end, repository)?;
+    let bars = repository.load_market_bars(source, root, timeframe, request.start, request.end)?;
+    if bars.is_empty() {
+        bail!("No stored bars found for {source}/{}/{}", root.as_str(), timeframe.label());
+    }
+
+    let backtest_config = backtest_config(config);
+    let guard = StaticPropRuleGuard::new(backtest_config.risk_rules);
+    let strategy = MovingAverageCrossoverStrategy::new(
+        config.strategy.short_window,
+        config.strategy.long_window,
+    );
+    let mut replay = BacktestReplay::new(strategy, bars, request, guard, backtest_config);
+    let snapshot = repository.load_operator_snapshot()?;
+
+    run_replay_dashboard(&mut replay, &snapshot, PlaybackSettings::from_millis(playback_ms.max(1)))
+}
+
 fn resolve_request(
     source: &str,
     root: ContractRoot,
@@ -304,7 +338,7 @@ fn resolve_request(
 fn backtest_config(config: &AppConfig) -> BacktestConfig {
     BacktestConfig {
         risk_rules: config.prop_rule_settings(),
-        channels: vec![DeliveryChannel::Telegram],
+        channels: Vec::new(),
         roll_days_before_expiry: config.strategy.roll_days_before_expiry,
     }
 }

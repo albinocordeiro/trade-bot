@@ -42,3 +42,7 @@ signals root="mes" timeframe="one-minute" config="tradebot.toml":
 # Open the local operator console.
 tui database="tradebot.sqlite" config="tradebot.toml":
   cargo run -p tradebot-app -- --config {{config}} --database {{database}} tui
+
+# Launch the backtest replay TUI with configurable playback speed and range.
+replay root="mes" timeframe="one-minute" playback_ms="1000" config="tradebot.toml" database="tradebot.sqlite" start="" end="":
+  cargo run -p tradebot-app -- --config {{config}} --database {{database}} tui --root {{root}} --timeframe {{timeframe}} {{ if start != "" { "--start " + start } else { "" } }} {{ if end != "" { "--end " + end } else { "" } }} --playback-ms {{playback_ms}}

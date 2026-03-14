@@ -1,4 +1,5 @@
-mod dashboard;
+mod render;
+mod replay;
 mod signal_feed;
 
-pub use dashboard::run_dashboard;
+pub use replay::{PlaybackSettings, run_replay_dashboard};

@@ -47,7 +47,18 @@ pub enum Command {
         #[arg(long)]
         end: Option<DateTime<Utc>>,
     },
-    Tui,
+    Tui {
+        #[arg(long, value_enum, default_value_t = CliRoot::Mes)]
+        root: CliRoot,
+        #[arg(long, value_enum, default_value_t = CliTimeframe::OneMinute)]
+        timeframe: CliTimeframe,
+        #[arg(long)]
+        start: Option<DateTime<Utc>>,
+        #[arg(long)]
+        end: Option<DateTime<Utc>>,
+        #[arg(long, default_value_t = 1000)]
+        playback_ms: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]

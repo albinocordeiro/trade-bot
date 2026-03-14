@@ -1,7 +1,8 @@
+use crate::replay::{build_risk_snapshot, position_quantity};
 use crate::{BacktestMetrics, BacktestReport, ExecutedRecommendation};
 use anyhow::Result;
 use std::collections::VecDeque;
-use tradebot_domain::{DeliveryChannel, PropRuleSettings, RiskSnapshot};
+use tradebot_domain::{DeliveryChannel, PropRuleSettings};
 use tradebot_engine::{
     HistoricalDataRequest, HistoricalDataSource, PropRuleGuard, QuarterlyRollPolicy, SignalPipeline,
 };
@@ -114,31 +115,6 @@ impl BacktestService {
             open_position: final_state.position,
             recommendations,
         })
-    }
-}
-
-fn position_quantity(position: &tradebot_domain::PaperPosition) -> i32 {
-    match position.side {
-        tradebot_domain::PositionSide::Long => position.quantity,
-        tradebot_domain::PositionSide::Short => -position.quantity,
-    }
-}
-
-fn build_risk_snapshot(
-    state: &tradebot_execution::PaperExecutionState,
-    settings: &PropRuleSettings,
-) -> RiskSnapshot {
-    let total_pnl = state.realized_pnl + state.unrealized_pnl;
-    let remaining_loss_buffer = settings.daily_loss_limit + total_pnl;
-    let open_contracts = state.position.as_ref().map(|position| position.quantity).unwrap_or(0);
-
-    RiskSnapshot {
-        daily_realized_pnl: state.realized_pnl,
-        daily_unrealized_pnl: state.unrealized_pnl,
-        open_contracts,
-        max_contracts: settings.max_contracts,
-        remaining_loss_buffer,
-        trading_enabled: remaining_loss_buffer > 0.0,
     }
 }
 

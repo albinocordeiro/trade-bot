@@ -2531,8 +2531,11 @@ dependencies = [
  "chrono",
  "crossterm 0.28.1",
  "ratatui",
+ "tradebot-backtest",
  "tradebot-domain",
+ "tradebot-engine",
  "tradebot-storage",
+ "tradebot-strategy-sdk",
 ]
 
 [[package]]
