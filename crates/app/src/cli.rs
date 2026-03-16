@@ -18,7 +18,7 @@ pub struct Cli {
 pub enum Command {
     Demo,
     ImportDatabento {
-        #[arg(long, value_enum, default_value_t = CliRoot::Mes)]
+        #[arg(long, value_enum, default_value_t = CliRoot::Mnq)]
         root: CliRoot,
         #[arg(long, value_enum, default_value_t = CliTimeframe::OneMinute)]
         timeframe: CliTimeframe,
@@ -28,7 +28,7 @@ pub enum Command {
         end: DateTime<Utc>,
     },
     Backtest {
-        #[arg(long, value_enum, default_value_t = CliRoot::Mes)]
+        #[arg(long, value_enum, default_value_t = CliRoot::Mnq)]
         root: CliRoot,
         #[arg(long, value_enum, default_value_t = CliTimeframe::OneMinute)]
         timeframe: CliTimeframe,
@@ -38,7 +38,7 @@ pub enum Command {
         end: Option<DateTime<Utc>>,
     },
     Signals {
-        #[arg(long, value_enum, default_value_t = CliRoot::Mes)]
+        #[arg(long, value_enum, default_value_t = CliRoot::Mnq)]
         root: CliRoot,
         #[arg(long, value_enum, default_value_t = CliTimeframe::OneMinute)]
         timeframe: CliTimeframe,
@@ -48,7 +48,7 @@ pub enum Command {
         end: Option<DateTime<Utc>>,
     },
     Tui {
-        #[arg(long, value_enum, default_value_t = CliRoot::Mes)]
+        #[arg(long, value_enum, default_value_t = CliRoot::Mnq)]
         root: CliRoot,
         #[arg(long, value_enum, default_value_t = CliTimeframe::OneMinute)]
         timeframe: CliTimeframe,

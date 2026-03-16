@@ -1,11 +1,14 @@
-use crate::{BacktestConfig, BacktestMetrics, BacktestReport, ExecutedRecommendation};
+use crate::{
+    BacktestConfig, BacktestMetrics, BacktestReport, ExecutedRecommendation, ExecutedTrade,
+    analyze_executed_trades,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::collections::VecDeque;
 use tradebot_domain::{Bar, PaperPosition, PropRuleSettings, RiskSnapshot};
 use tradebot_engine::{HistoricalDataRequest, PropRuleGuard, SignalDecision, SignalPipeline};
-use tradebot_execution::{PaperExecutionState, SimulatedExecutionSink};
-use tradebot_strategy_sdk::Strategy;
+use tradebot_execution::{PaperExecutionState, SimulatedExecutionSink, SimulatedTrade};
+use tradebot_strategy_sdk::{Strategy, StrategyOverlaySnapshot};
 
 const SIGNAL_CONTEXT_BARS: usize = 24;
 
@@ -29,12 +32,14 @@ pub struct BacktestReplay<S, G> {
     latest_risk: RiskSnapshot,
     latest_decision: Option<SignalDecision>,
     recommendations: Vec<ExecutedRecommendation>,
+    closed_trades: Vec<ExecutedTrade>,
     events: Vec<ReplayEvent>,
     generated_signals: usize,
     blocked_signals: usize,
     executed_orders: usize,
     peak_equity: f64,
     max_drawdown: f64,
+    cached_metrics: BacktestMetrics,
     recent_bars: VecDeque<Bar>,
 }
 
@@ -52,6 +57,7 @@ where
     ) -> Self {
         let strategy_name = strategy.name();
         let roll_days_before_expiry = config.roll_days_before_expiry;
+        let simulation_settings = config.simulation_settings;
         let initial_risk =
             RiskSnapshot::flat(config.risk_rules.max_contracts, config.risk_rules.daily_loss_limit);
 
@@ -65,17 +71,31 @@ where
             pipeline: SignalPipeline::new(tradebot_engine::QuarterlyRollPolicy::new(
                 roll_days_before_expiry,
             )),
-            paper_sink: SimulatedExecutionSink::new(),
+            paper_sink: SimulatedExecutionSink::new(simulation_settings),
             cursor: 0,
             latest_risk: initial_risk,
             latest_decision: None,
             recommendations: Vec::new(),
+            closed_trades: Vec::new(),
             events: Vec::new(),
             generated_signals: 0,
             blocked_signals: 0,
             executed_orders: 0,
             peak_equity: 0.0,
             max_drawdown: 0.0,
+            cached_metrics: BacktestMetrics {
+                processed_bars: 0,
+                generated_signals: 0,
+                blocked_signals: 0,
+                executed_orders: 0,
+                closed_trades: 0,
+                gross_realized_pnl: 0.0,
+                realized_pnl: 0.0,
+                unrealized_pnl: 0.0,
+                commissions_paid: 0.0,
+                max_drawdown: 0.0,
+                trade_quality: crate::TradeQualityMetrics::default(),
+            },
             recent_bars: VecDeque::with_capacity(SIGNAL_CONTEXT_BARS),
         }
     }
@@ -95,7 +115,7 @@ where
 
         // Mark the open paper position against the incoming bar first so the strategy sees
         // the same risk state a real operator would see at that point in the replay.
-        self.paper_sink.mark_to_market(&bar);
+        let risk_exit_notes = self.paper_sink.mark_to_market(&bar);
         let state_before_signal = self.paper_sink.snapshot();
         let risk_snapshot = build_risk_snapshot(&state_before_signal, &self.config.risk_rules);
         let current_position =
@@ -111,9 +131,18 @@ where
             &context_bars,
             current_position,
             risk_snapshot,
+            &self.config.simulation_settings,
             self.config.channels.clone(),
             self.config.risk_rules.manual_ack_required,
         )?;
+
+        if !risk_exit_notes.is_empty() {
+            self.events.push(ReplayEvent {
+                timestamp: bar.timestamp,
+                headline: "Simulated risk exit".to_string(),
+                details: risk_exit_notes,
+            });
+        }
 
         if let Some(decision) = &self.latest_decision {
             self.generated_signals += 1;
@@ -125,11 +154,32 @@ where
             self.events.push(replay_event(decision));
         }
 
+        self.sync_closed_trades();
+
         let state_after_signal = self.paper_sink.snapshot();
         self.latest_risk = build_risk_snapshot(&state_after_signal, &self.config.risk_rules);
         let equity = state_after_signal.realized_pnl + state_after_signal.unrealized_pnl;
         self.peak_equity = self.peak_equity.max(equity);
         self.max_drawdown = self.max_drawdown.max(self.peak_equity - equity);
+        let trade_quality =
+            if state_after_signal.trades_executed != self.cached_metrics.closed_trades {
+                analyze_executed_trades(&self.closed_trades)
+            } else {
+                self.cached_metrics.trade_quality
+            };
+        self.cached_metrics = BacktestMetrics {
+            processed_bars: self.cursor,
+            generated_signals: self.generated_signals,
+            blocked_signals: self.blocked_signals,
+            executed_orders: self.executed_orders,
+            closed_trades: state_after_signal.trades_executed,
+            gross_realized_pnl: state_after_signal.gross_realized_pnl,
+            realized_pnl: state_after_signal.realized_pnl,
+            unrealized_pnl: state_after_signal.unrealized_pnl,
+            commissions_paid: state_after_signal.commissions_paid,
+            max_drawdown: self.max_drawdown,
+            trade_quality,
+        };
 
         Ok(true)
     }
@@ -171,6 +221,10 @@ where
         self.paper_sink.snapshot()
     }
 
+    pub fn simulation_settings(&self) -> tradebot_domain::SimulationSettings {
+        self.config.simulation_settings
+    }
+
     pub fn latest_decision(&self) -> Option<&SignalDecision> {
         self.latest_decision.as_ref()
     }
@@ -179,33 +233,38 @@ where
         &self.recommendations
     }
 
+    pub fn strategy_overlay(&self) -> StrategyOverlaySnapshot {
+        self.strategy.overlay_snapshot()
+    }
+
+    pub fn trades(&self) -> &[ExecutedTrade] {
+        &self.closed_trades
+    }
+
     pub fn events(&self) -> &[ReplayEvent] {
         &self.events
     }
 
     pub fn metrics(&self) -> BacktestMetrics {
-        let state = self.paper_sink.snapshot();
-
-        BacktestMetrics {
-            processed_bars: self.cursor,
-            generated_signals: self.generated_signals,
-            blocked_signals: self.blocked_signals,
-            executed_orders: self.executed_orders,
-            closed_trades: state.trades_executed,
-            realized_pnl: state.realized_pnl,
-            unrealized_pnl: state.unrealized_pnl,
-            max_drawdown: self.max_drawdown,
-        }
+        self.cached_metrics.clone()
     }
 
     pub fn report(&self) -> BacktestReport {
         let state = self.paper_sink.snapshot();
 
         BacktestReport {
-            metrics: self.metrics(),
+            metrics: self.cached_metrics.clone(),
             latest_risk: self.latest_risk,
             open_position: state.position,
             recommendations: self.recommendations.clone(),
+            trades: self.closed_trades.clone(),
+        }
+    }
+
+    fn sync_closed_trades(&mut self) {
+        while self.closed_trades.len() < self.paper_sink.trades().len() {
+            let next_trade = &self.paper_sink.trades()[self.closed_trades.len()];
+            self.closed_trades.push(executed_trade(next_trade));
         }
     }
 }
@@ -245,6 +304,22 @@ fn executed_recommendation(decision: &SignalDecision) -> ExecutedRecommendation 
     }
 }
 
+pub(crate) fn executed_trade(trade: &SimulatedTrade) -> ExecutedTrade {
+    ExecutedTrade {
+        entry_time: trade.entry_time,
+        exit_time: trade.exit_time,
+        contract: trade.contract.clone(),
+        side: trade.side,
+        quantity: trade.quantity,
+        entry_price: trade.entry_price,
+        exit_price: trade.exit_price,
+        gross_realized_pnl: trade.gross_realized_pnl,
+        commissions_paid: trade.commissions_paid,
+        realized_pnl: trade.realized_pnl,
+        exit_reason: trade.exit_reason.clone(),
+    }
+}
+
 fn replay_event(decision: &SignalDecision) -> ReplayEvent {
     let signal = &decision.recommendation.signal;
     let status = if decision.guard_decision.allowed { "executed" } else { "blocked" };
@@ -277,7 +352,9 @@ mod tests {
     use super::BacktestReplay;
     use crate::BacktestConfig;
     use chrono::{NaiveTime, TimeZone, Utc};
-    use tradebot_domain::{Bar, ContractRoot, InstrumentId, PropRuleSettings, Timeframe};
+    use tradebot_domain::{
+        Bar, ContractRoot, InstrumentId, PropRuleSettings, SimulationSettings, Timeframe,
+    };
     use tradebot_engine::{HistoricalDataRequest, StaticPropRuleGuard};
     use tradebot_strategy_sdk::MovingAverageCrossoverStrategy;
 
@@ -310,9 +387,13 @@ mod tests {
                 daily_loss_limit: 500.0,
                 flatten_deadline_utc: NaiveTime::from_hms_opt(20, 0, 0).unwrap(),
                 manual_ack_required: true,
+                enforce_account_guards: true,
+                enforce_flatten_deadline: true,
+                require_delivery_channel: false,
             },
             channels: Vec::new(),
             roll_days_before_expiry: 8,
+            simulation_settings: SimulationSettings::default(),
         };
         let mut replay = BacktestReplay::new(
             MovingAverageCrossoverStrategy::new(2, 3),

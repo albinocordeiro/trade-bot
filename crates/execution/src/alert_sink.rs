@@ -196,6 +196,9 @@ mod tests {
                 daily_loss_limit: 500.0,
                 flatten_deadline_utc: NaiveTime::from_hms_opt(20, 0, 0).unwrap(),
                 manual_ack_required: true,
+                enforce_account_guards: true,
+                enforce_flatten_deadline: true,
+                require_delivery_channel: true,
             }
             .max_contracts,
             2

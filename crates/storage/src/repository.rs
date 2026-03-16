@@ -5,7 +5,7 @@ use std::path::Path;
 use tradebot_backtest::BacktestReport;
 use tradebot_domain::{
     Bar, ContractRoot, InstrumentId, NotificationMessage, NotificationReceipt, SignalCardPayload,
-    Timeframe,
+    SimulationSettings, Timeframe,
 };
 use tradebot_engine::{HistoricalDataRequest, HistoricalDataSource};
 
@@ -13,14 +13,28 @@ use tradebot_engine::{HistoricalDataRequest, HistoricalDataSource};
 pub struct StoredRunSummary {
     pub name: String,
     pub created_at: String,
+    pub run_kind: String,
+    pub run_group: Option<String>,
+    pub run_rank: Option<usize>,
+    pub strategy_name: String,
+    pub root: String,
+    pub timeframe: String,
+    pub start_at: String,
+    pub end_at: String,
+    pub processed_bars: usize,
     pub realized_pnl: f64,
+    pub gross_realized_pnl: f64,
+    pub unrealized_pnl: f64,
+    pub commissions_paid: f64,
     pub max_drawdown: f64,
     pub generated_signals: usize,
+    pub closed_trades: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OperatorSnapshot {
     pub last_run: Option<StoredRunSummary>,
+    pub recent_runs: Vec<StoredRunSummary>,
     pub signal_cards: Vec<StoredSignalCard>,
     pub stored_market_events: usize,
 }
@@ -45,6 +59,32 @@ pub struct StoredMarketBar {
 pub struct MarketDataRange {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BacktestRunMetadata {
+    pub strategy_name: String,
+    pub request: HistoricalDataRequest,
+    pub simulation_settings: SimulationSettings,
+    pub strategy_settings_json: String,
+    pub run_kind: String,
+    pub run_group: Option<String>,
+    pub run_rank: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredTradeRecord {
+    pub entry_time: String,
+    pub exit_time: String,
+    pub contract: String,
+    pub side: String,
+    pub quantity: i32,
+    pub entry_price: f64,
+    pub exit_price: f64,
+    pub gross_realized_pnl: f64,
+    pub commissions_paid: f64,
+    pub realized_pnl: f64,
+    pub exit_reason: String,
 }
 
 pub struct SqliteRepository {
@@ -203,14 +243,22 @@ impl SqliteRepository {
         }))
     }
 
-    pub fn record_backtest_run(&self, name: &str, report: &BacktestReport) -> Result<()> {
+    pub fn record_backtest_run(
+        &self,
+        name: &str,
+        report: &BacktestReport,
+        metadata: &BacktestRunMetadata,
+    ) -> Result<StoredRunSummary> {
         let created_at = Utc::now().to_rfc3339();
         self.connection.execute(
             r#"
             INSERT INTO backtest_runs (
                 name, created_at, processed_bars, generated_signals, blocked_signals,
-                executed_orders, closed_trades, realized_pnl, unrealized_pnl, max_drawdown, open_position
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                executed_orders, closed_trades, gross_realized_pnl, realized_pnl, unrealized_pnl,
+                commissions_paid, max_drawdown, open_position, strategy_name, root, timeframe,
+                start_at, end_at, simulation_settings_json, strategy_settings_json,
+                run_kind, run_group, run_rank
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
             "#,
             params![
                 name,
@@ -220,10 +268,22 @@ impl SqliteRepository {
                 report.metrics.blocked_signals as i64,
                 report.metrics.executed_orders as i64,
                 report.metrics.closed_trades as i64,
+                report.metrics.gross_realized_pnl,
                 report.metrics.realized_pnl,
                 report.metrics.unrealized_pnl,
+                report.metrics.commissions_paid,
                 report.metrics.max_drawdown,
-                report.open_position.as_ref().map(|position| position.contract.to_string())
+                report.open_position.as_ref().map(|position| position.contract.to_string()),
+                metadata.strategy_name,
+                metadata.request.root.as_str(),
+                metadata.request.timeframe.label(),
+                metadata.request.start.to_rfc3339(),
+                metadata.request.end.to_rfc3339(),
+                serde_json::to_string(&metadata.simulation_settings)?,
+                metadata.strategy_settings_json,
+                metadata.run_kind,
+                metadata.run_group,
+                metadata.run_rank.map(|rank| rank as i64),
             ],
         )?;
         let run_id = self.connection.last_insert_rowid();
@@ -245,7 +305,134 @@ impl SqliteRepository {
             )?;
         }
 
-        Ok(())
+        for trade in &report.trades {
+            self.connection.execute(
+                r#"
+                INSERT INTO executed_trades (
+                    run_id, entry_time, exit_time, contract, side, quantity, entry_price, exit_price,
+                    gross_realized_pnl, commissions_paid, realized_pnl, exit_reason
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                "#,
+                params![
+                    run_id,
+                    trade.entry_time.to_rfc3339(),
+                    trade.exit_time.to_rfc3339(),
+                    trade.contract,
+                    format!("{:?}", trade.side),
+                    trade.quantity,
+                    trade.entry_price,
+                    trade.exit_price,
+                    trade.gross_realized_pnl,
+                    trade.commissions_paid,
+                    trade.realized_pnl,
+                    trade.exit_reason,
+                ],
+            )?;
+        }
+
+        Ok(StoredRunSummary {
+            name: name.to_string(),
+            created_at,
+            run_kind: metadata.run_kind.clone(),
+            run_group: metadata.run_group.clone(),
+            run_rank: metadata.run_rank,
+            strategy_name: metadata.strategy_name.clone(),
+            root: metadata.request.root.as_str().to_string(),
+            timeframe: metadata.request.timeframe.label().to_string(),
+            start_at: metadata.request.start.to_rfc3339(),
+            end_at: metadata.request.end.to_rfc3339(),
+            processed_bars: report.metrics.processed_bars,
+            realized_pnl: report.metrics.realized_pnl,
+            gross_realized_pnl: report.metrics.gross_realized_pnl,
+            unrealized_pnl: report.metrics.unrealized_pnl,
+            commissions_paid: report.metrics.commissions_paid,
+            max_drawdown: report.metrics.max_drawdown,
+            generated_signals: report.metrics.generated_signals,
+            closed_trades: report.metrics.closed_trades,
+        })
+    }
+
+    pub fn load_run_trades(&self, run_name: &str) -> Result<Vec<StoredTradeRecord>> {
+        let Some(run_id) = self
+            .connection
+            .query_row(
+                "SELECT id FROM backtest_runs WHERE name = ?1 ORDER BY id DESC LIMIT 1",
+                params![run_name],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut statement = self.connection.prepare(
+            r#"
+            SELECT entry_time, exit_time, contract, side, quantity, entry_price, exit_price,
+                   gross_realized_pnl, commissions_paid, realized_pnl, exit_reason
+            FROM executed_trades
+            WHERE run_id = ?1
+            ORDER BY id ASC
+            "#,
+        )?;
+
+        statement
+            .query_map(params![run_id], |row| {
+                Ok(StoredTradeRecord {
+                    entry_time: row.get(0)?,
+                    exit_time: row.get(1)?,
+                    contract: row.get(2)?,
+                    side: row.get(3)?,
+                    quantity: row.get(4)?,
+                    entry_price: row.get(5)?,
+                    exit_price: row.get(6)?,
+                    gross_realized_pnl: row.get(7)?,
+                    commissions_paid: row.get(8)?,
+                    realized_pnl: row.get(9)?,
+                    exit_reason: row.get(10)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn load_recent_runs(&self, limit: usize) -> Result<Vec<StoredRunSummary>> {
+        let mut statement = self.connection.prepare(
+            r#"
+            SELECT
+                name, created_at, run_kind, run_group, run_rank, strategy_name, root, timeframe,
+                start_at, end_at, processed_bars, realized_pnl, gross_realized_pnl, unrealized_pnl,
+                commissions_paid, max_drawdown, generated_signals, closed_trades
+            FROM backtest_runs
+            ORDER BY id DESC
+            LIMIT ?1
+            "#,
+        )?;
+
+        statement
+            .query_map(params![limit as i64], |row| {
+                Ok(StoredRunSummary {
+                    name: row.get(0)?,
+                    created_at: row.get(1)?,
+                    run_kind: row.get(2)?,
+                    run_group: row.get(3)?,
+                    run_rank: row.get::<_, Option<i64>>(4)?.map(|value| value as usize),
+                    strategy_name: row.get(5)?,
+                    root: row.get(6)?,
+                    timeframe: row.get(7)?,
+                    start_at: row.get(8)?,
+                    end_at: row.get(9)?,
+                    processed_bars: row.get::<_, i64>(10)? as usize,
+                    realized_pnl: row.get(11)?,
+                    gross_realized_pnl: row.get(12)?,
+                    unrealized_pnl: row.get(13)?,
+                    commissions_paid: row.get(14)?,
+                    max_drawdown: row.get(15)?,
+                    generated_signals: row.get::<_, i64>(16)? as usize,
+                    closed_trades: row.get::<_, i64>(17)? as usize,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     pub fn record_notification(
@@ -284,7 +471,10 @@ impl SqliteRepository {
             .connection
             .query_row(
                 r#"
-                SELECT name, created_at, realized_pnl, max_drawdown, generated_signals
+                SELECT
+                    name, created_at, run_kind, run_group, run_rank, strategy_name, root, timeframe,
+                    start_at, end_at, processed_bars, realized_pnl, gross_realized_pnl, unrealized_pnl,
+                    commissions_paid, max_drawdown, generated_signals, closed_trades
                 FROM backtest_runs
                 ORDER BY id DESC
                 LIMIT 1
@@ -294,13 +484,27 @@ impl SqliteRepository {
                     Ok(StoredRunSummary {
                         name: row.get(0)?,
                         created_at: row.get(1)?,
-                        realized_pnl: row.get(2)?,
-                        max_drawdown: row.get(3)?,
-                        generated_signals: row.get::<_, i64>(4)? as usize,
+                        run_kind: row.get(2)?,
+                        run_group: row.get(3)?,
+                        run_rank: row.get::<_, Option<i64>>(4)?.map(|value| value as usize),
+                        strategy_name: row.get(5)?,
+                        root: row.get(6)?,
+                        timeframe: row.get(7)?,
+                        start_at: row.get(8)?,
+                        end_at: row.get(9)?,
+                        processed_bars: row.get::<_, i64>(10)? as usize,
+                        realized_pnl: row.get(11)?,
+                        gross_realized_pnl: row.get(12)?,
+                        unrealized_pnl: row.get(13)?,
+                        commissions_paid: row.get(14)?,
+                        max_drawdown: row.get(15)?,
+                        generated_signals: row.get::<_, i64>(16)? as usize,
+                        closed_trades: row.get::<_, i64>(17)? as usize,
                     })
                 },
             )
             .ok();
+        let recent_runs = self.load_recent_runs(10)?;
 
         let signal_cards = {
             let mut statement = self.connection.prepare(
@@ -336,7 +540,7 @@ impl SqliteRepository {
                 .query_row("SELECT COUNT(*) FROM market_events", [], |row| row.get::<_, i64>(0))?
                 as usize;
 
-        Ok(OperatorSnapshot { last_run, signal_cards, stored_market_events })
+        Ok(OperatorSnapshot { last_run, recent_runs, signal_cards, stored_market_events })
     }
 
     fn init(&self) -> Result<()> {
@@ -351,10 +555,22 @@ impl SqliteRepository {
                 blocked_signals INTEGER NOT NULL,
                 executed_orders INTEGER NOT NULL,
                 closed_trades INTEGER NOT NULL,
+                gross_realized_pnl REAL NOT NULL DEFAULT 0.0,
                 realized_pnl REAL NOT NULL,
                 unrealized_pnl REAL NOT NULL,
+                commissions_paid REAL NOT NULL DEFAULT 0.0,
                 max_drawdown REAL NOT NULL,
-                open_position TEXT
+                open_position TEXT,
+                strategy_name TEXT NOT NULL DEFAULT '',
+                root TEXT NOT NULL DEFAULT '',
+                timeframe TEXT NOT NULL DEFAULT '1m',
+                start_at TEXT NOT NULL DEFAULT '',
+                end_at TEXT NOT NULL DEFAULT '',
+                simulation_settings_json TEXT NOT NULL DEFAULT '{}',
+                strategy_settings_json TEXT NOT NULL DEFAULT '{}',
+                run_kind TEXT NOT NULL DEFAULT 'backtest',
+                run_group TEXT,
+                run_rank INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS recommendations (
@@ -393,8 +609,36 @@ impl SqliteRepository {
                 normalized_close REAL NOT NULL,
                 normalized_volume INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS executed_trades (
+                id INTEGER PRIMARY KEY,
+                run_id INTEGER NOT NULL,
+                entry_time TEXT NOT NULL,
+                exit_time TEXT NOT NULL,
+                contract TEXT NOT NULL,
+                side TEXT NOT NULL,
+                quantity INTEGER NOT NULL,
+                entry_price REAL NOT NULL,
+                exit_price REAL NOT NULL,
+                gross_realized_pnl REAL NOT NULL,
+                commissions_paid REAL NOT NULL,
+                realized_pnl REAL NOT NULL,
+                exit_reason TEXT NOT NULL
+            );
             "#,
         )?;
+        self.ensure_backtest_run_column("gross_realized_pnl", "REAL NOT NULL DEFAULT 0.0")?;
+        self.ensure_backtest_run_column("commissions_paid", "REAL NOT NULL DEFAULT 0.0")?;
+        self.ensure_backtest_run_column("strategy_name", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_backtest_run_column("root", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_backtest_run_column("timeframe", "TEXT NOT NULL DEFAULT '1m'")?;
+        self.ensure_backtest_run_column("start_at", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_backtest_run_column("end_at", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_backtest_run_column("simulation_settings_json", "TEXT NOT NULL DEFAULT '{}'")?;
+        self.ensure_backtest_run_column("strategy_settings_json", "TEXT NOT NULL DEFAULT '{}'")?;
+        self.ensure_backtest_run_column("run_kind", "TEXT NOT NULL DEFAULT 'backtest'")?;
+        self.ensure_backtest_run_column("run_group", "TEXT")?;
+        self.ensure_backtest_run_column("run_rank", "INTEGER")?;
         self.ensure_market_event_column("vendor_symbol", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_market_event_column("timeframe", "TEXT NOT NULL DEFAULT '1m'")?;
         self.ensure_market_event_column("normalized_open", "REAL NOT NULL DEFAULT 0.0")?;
@@ -413,6 +657,18 @@ impl SqliteRepository {
         Ok(())
     }
 
+    fn ensure_backtest_run_column(&self, column_name: &str, sql_fragment: &str) -> Result<()> {
+        if self.backtest_run_has_column(column_name)? {
+            return Ok(());
+        }
+
+        self.connection.execute(
+            &format!("ALTER TABLE backtest_runs ADD COLUMN {column_name} {sql_fragment}"),
+            [],
+        )?;
+        Ok(())
+    }
+
     fn ensure_market_event_column(&self, column_name: &str, sql_fragment: &str) -> Result<()> {
         if self.market_event_has_column(column_name)? {
             return Ok(());
@@ -427,6 +683,14 @@ impl SqliteRepository {
 
     fn market_event_has_column(&self, column_name: &str) -> Result<bool> {
         let mut statement = self.connection.prepare("PRAGMA table_info(market_events)")?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(columns.iter().any(|column| column == column_name))
+    }
+
+    fn backtest_run_has_column(&self, column_name: &str) -> Result<bool> {
+        let mut statement = self.connection.prepare("PRAGMA table_info(backtest_runs)")?;
         let columns = statement
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -460,14 +724,17 @@ fn to_sql_error(error: chrono::ParseError) -> rusqlite::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{SqliteRepository, StoredMarketBar};
+    use super::{BacktestRunMetadata, SqliteRepository, StoredMarketBar};
     use chrono::{TimeZone, Utc};
-    use tradebot_backtest::{BacktestMetrics, BacktestReport, ExecutedRecommendation};
+    use tradebot_backtest::{
+        BacktestMetrics, BacktestReport, ExecutedRecommendation, ExecutedTrade, TradeQualityMetrics,
+    };
     use tradebot_domain::{
         Bar, ContractId, ContractMonth, ContractRoot, DeliveryChannel, InstrumentId,
         NotificationMessage, NotificationReceipt, PositionSide, RiskSnapshot, SignalCardPayload,
-        SignalSide, Timeframe,
+        SignalSide, SimulationSettings, Timeframe,
     };
+    use tradebot_engine::HistoricalDataRequest;
 
     #[test]
     fn stores_backtest_and_market_events() {
@@ -501,9 +768,12 @@ mod tests {
                         blocked_signals: 0,
                         executed_orders: 1,
                         closed_trades: 0,
+                        gross_realized_pnl: 0.0,
                         realized_pnl: 0.0,
                         unrealized_pnl: 0.0,
+                        commissions_paid: 0.0,
                         max_drawdown: 0.0,
+                        trade_quality: TradeQualityMetrics::default(),
                     },
                     latest_risk: RiskSnapshot::flat(1, 500.0),
                     open_position: Some(tradebot_domain::PaperPosition {
@@ -524,6 +794,33 @@ mod tests {
                         allowed: true,
                         notes: vec!["opened".into()],
                     }],
+                    trades: vec![ExecutedTrade {
+                        entry_time: bar.timestamp,
+                        exit_time: bar.timestamp,
+                        contract: "MESH26".into(),
+                        side: PositionSide::Long,
+                        quantity: 1,
+                        entry_price: 1.0,
+                        exit_price: 1.0,
+                        gross_realized_pnl: 0.0,
+                        commissions_paid: 0.0,
+                        realized_pnl: 0.0,
+                        exit_reason: "reverse signal".into(),
+                    }],
+                },
+                &BacktestRunMetadata {
+                    strategy_name: "fair_value_gap".into(),
+                    request: HistoricalDataRequest {
+                        root: ContractRoot::Mes,
+                        timeframe: Timeframe::OneMinute,
+                        start: bar.timestamp,
+                        end: bar.timestamp,
+                    },
+                    simulation_settings: SimulationSettings::default(),
+                    strategy_settings_json: "{\"min_gap_points\":2.0}".into(),
+                    run_kind: "backtest".into(),
+                    run_group: None,
+                    run_rank: None,
                 },
             )
             .unwrap();
@@ -546,10 +843,14 @@ mod tests {
             .unwrap();
 
         let snapshot = repository.load_operator_snapshot().unwrap();
+        let trades = repository.load_run_trades("demo").unwrap();
 
         assert_eq!(snapshot.stored_market_events, 1);
         assert!(snapshot.last_run.is_some());
+        assert_eq!(snapshot.recent_runs.len(), 1);
         assert!(snapshot.signal_cards.is_empty());
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].exit_reason, "reverse signal");
     }
 
     #[test]

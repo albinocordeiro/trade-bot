@@ -1,8 +1,8 @@
-use crate::replay::{build_risk_snapshot, position_quantity};
-use crate::{BacktestMetrics, BacktestReport, ExecutedRecommendation};
+use crate::replay::{build_risk_snapshot, executed_trade, position_quantity};
+use crate::{BacktestMetrics, BacktestReport, ExecutedRecommendation, analyze_executed_trades};
 use anyhow::Result;
 use std::collections::VecDeque;
-use tradebot_domain::{DeliveryChannel, PropRuleSettings};
+use tradebot_domain::{DeliveryChannel, PropRuleSettings, SimulationSettings};
 use tradebot_engine::{
     HistoricalDataRequest, HistoricalDataSource, PropRuleGuard, QuarterlyRollPolicy, SignalPipeline,
 };
@@ -14,6 +14,7 @@ pub struct BacktestConfig {
     pub risk_rules: PropRuleSettings,
     pub channels: Vec<DeliveryChannel>,
     pub roll_days_before_expiry: u64,
+    pub simulation_settings: SimulationSettings,
 }
 
 pub struct BacktestService {
@@ -43,7 +44,7 @@ impl BacktestService {
         G: PropRuleGuard,
     {
         let bars = source.load_bars(&request)?;
-        let mut paper_sink = SimulatedExecutionSink::new();
+        let mut paper_sink = SimulatedExecutionSink::new(config.simulation_settings);
         let mut recommendations = Vec::new();
         let mut peak_equity = 0.0_f64;
         let mut max_drawdown = 0.0_f64;
@@ -74,6 +75,7 @@ impl BacktestService {
                 &context_bars,
                 current_position,
                 risk_snapshot,
+                &config.simulation_settings,
                 config.channels.clone(),
                 config.risk_rules.manual_ack_required,
             )? {
@@ -99,6 +101,8 @@ impl BacktestService {
 
         let final_state = paper_sink.snapshot();
         let latest_risk = build_risk_snapshot(&final_state, &config.risk_rules);
+        let trades = paper_sink.trades().iter().map(executed_trade).collect::<Vec<_>>();
+        let trade_quality = analyze_executed_trades(&trades);
 
         Ok(BacktestReport {
             metrics: BacktestMetrics {
@@ -107,13 +111,17 @@ impl BacktestService {
                 blocked_signals,
                 executed_orders,
                 closed_trades: final_state.trades_executed,
+                gross_realized_pnl: final_state.gross_realized_pnl,
                 realized_pnl: final_state.realized_pnl,
                 unrealized_pnl: final_state.unrealized_pnl,
+                commissions_paid: final_state.commissions_paid,
                 max_drawdown,
+                trade_quality,
             },
             latest_risk,
             open_position: final_state.position,
             recommendations,
+            trades,
         })
     }
 }
@@ -122,7 +130,9 @@ impl BacktestService {
 mod tests {
     use super::{BacktestConfig, BacktestService};
     use chrono::{NaiveTime, TimeZone, Utc};
-    use tradebot_domain::{ContractRoot, DeliveryChannel, PropRuleSettings, Timeframe};
+    use tradebot_domain::{
+        ContractRoot, DeliveryChannel, PropRuleSettings, SimulationSettings, Timeframe,
+    };
     use tradebot_engine::{HistoricalDataRequest, StaticPropRuleGuard};
     use tradebot_strategy_sdk::MovingAverageCrossoverStrategy;
 
@@ -162,9 +172,13 @@ mod tests {
                 daily_loss_limit: 500.0,
                 flatten_deadline_utc: NaiveTime::from_hms_opt(20, 0, 0).unwrap(),
                 manual_ack_required: true,
+                enforce_account_guards: true,
+                enforce_flatten_deadline: true,
+                require_delivery_channel: true,
             },
             channels: vec![DeliveryChannel::Telegram],
             roll_days_before_expiry: 8,
+            simulation_settings: SimulationSettings::default(),
         };
         let service = BacktestService::new(&config);
         let request = HistoricalDataRequest {

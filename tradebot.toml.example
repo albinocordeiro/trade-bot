@@ -13,6 +13,8 @@ mnq_continuous_symbol = "MNQ.c.0"
 roll_days_before_expiry = 8
 short_window = 2
 long_window = 3
+entry_window_start_et = "09:30:00"
+entry_window_end_et = "11:00:00"
 
 [risk]
 max_contracts = 1

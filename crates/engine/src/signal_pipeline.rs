@@ -3,7 +3,9 @@ use crate::{
     ports::{ExecutionContext, ExecutionReport, ExecutionSink, PropRuleGuard, SignalDecision},
 };
 use anyhow::Result;
-use tradebot_domain::{Bar, DeliveryChannel, RiskSnapshot, TradeRecommendation};
+use tradebot_domain::{
+    Bar, DeliveryChannel, RiskSnapshot, SignalSide, SimulationSettings, TradeRecommendation,
+};
 use tradebot_strategy_sdk::{Strategy, StrategyContext};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +27,7 @@ impl SignalPipeline {
         context_bars: &[Bar],
         current_position: i32,
         risk_snapshot: RiskSnapshot,
+        simulation_settings: &SimulationSettings,
         channels: Vec<DeliveryChannel>,
         manual_ack_required: bool,
     ) -> Result<Option<SignalDecision>>
@@ -45,13 +48,16 @@ impl SignalPipeline {
             return Ok(None);
         };
 
+        let (stop_loss, take_profit) =
+            simulated_exit_levels(bar.close, signal.side, simulation_settings);
+
         // Map the continuous research signal onto the current tradable contract at the boundary.
         let recommendation = TradeRecommendation {
             signal,
             tradable_contract: contract_chain.front_month,
             entry_reference: bar.close,
-            stop_loss: Some(bar.close * 0.995),
-            take_profit: Some(bar.close * 1.01),
+            stop_loss,
+            take_profit,
             manual_ack_required,
             channels,
         };
@@ -72,4 +78,29 @@ impl SignalPipeline {
 
         Ok(Some(SignalDecision { recommendation, guard_decision, execution_report }))
     }
+}
+
+fn simulated_exit_levels(
+    entry_reference: f64,
+    side: SignalSide,
+    settings: &SimulationSettings,
+) -> (Option<f64>, Option<f64>) {
+    let stop_loss = if settings.stop_loss_points > 0.0 {
+        Some(match side {
+            SignalSide::Long => entry_reference - settings.stop_loss_points,
+            SignalSide::Short => entry_reference + settings.stop_loss_points,
+        })
+    } else {
+        None
+    };
+    let take_profit = if settings.take_profit_points > 0.0 {
+        Some(match side {
+            SignalSide::Long => entry_reference + settings.take_profit_points,
+            SignalSide::Short => entry_reference - settings.take_profit_points,
+        })
+    } else {
+        None
+    };
+
+    (stop_loss, take_profit)
 }

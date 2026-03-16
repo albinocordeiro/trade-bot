@@ -30,4 +30,7 @@ pub struct PropRuleSettings {
     pub daily_loss_limit: f64,
     pub flatten_deadline_utc: NaiveTime,
     pub manual_ack_required: bool,
+    pub enforce_account_guards: bool,
+    pub enforce_flatten_deadline: bool,
+    pub require_delivery_channel: bool,
 }

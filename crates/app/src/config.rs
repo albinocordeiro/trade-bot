@@ -5,7 +5,8 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
 };
-use tradebot_domain::{ContractRoot, PropRuleSettings};
+use tradebot_domain::{ContractRoot, PropRuleSettings, ReplayExecutionMode, SimulationSettings};
+use tradebot_strategy_sdk::{FairValueGapConfig, FairValueGapEntryModel};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -45,6 +46,34 @@ impl AppConfig {
             daily_loss_limit: self.risk.daily_loss_limit,
             flatten_deadline_utc: self.risk.flatten_deadline_utc,
             manual_ack_required: self.risk.manual_ack_required,
+            enforce_account_guards: true,
+            enforce_flatten_deadline: true,
+            require_delivery_channel: true,
+        }
+    }
+
+    pub fn replay_simulation_settings(&self) -> SimulationSettings {
+        SimulationSettings {
+            execution_mode: ReplayExecutionMode::VisualStrategyOnly,
+            max_contracts: self.risk.max_contracts,
+            daily_loss_limit: self.risk.daily_loss_limit,
+            flatten_deadline_utc: self.risk.flatten_deadline_utc,
+            require_delivery_channel: true,
+            ..SimulationSettings::default()
+        }
+    }
+
+    pub fn fair_value_gap_config(&self) -> FairValueGapConfig {
+        FairValueGapConfig {
+            entry_model: self.strategy.entry_model,
+            min_gap_points: self.strategy.min_gap_points,
+            min_displacement_points: self.strategy.min_displacement_points,
+            max_gap_age_bars: self.strategy.max_gap_age_bars,
+            entry_level_ratio: self.strategy.entry_level_ratio,
+            setup_timeframe_minutes: self.strategy.setup_timeframe_minutes,
+            confirmation_timeframe_minutes: self.strategy.confirmation_timeframe_minutes,
+            entry_window_start_et: self.strategy.entry_window_start_et,
+            entry_window_end_et: self.strategy.entry_window_end_et,
         }
     }
 }
@@ -117,13 +146,33 @@ impl Default for DatabentoConfig {
 #[serde(default)]
 pub struct StrategyConfig {
     pub roll_days_before_expiry: u64,
-    pub short_window: usize,
-    pub long_window: usize,
+    pub entry_model: FairValueGapEntryModel,
+    pub min_gap_points: f64,
+    pub min_displacement_points: f64,
+    pub max_gap_age_bars: usize,
+    pub entry_level_ratio: f64,
+    pub setup_timeframe_minutes: usize,
+    pub confirmation_timeframe_minutes: usize,
+    #[serde(deserialize_with = "deserialize_naive_time")]
+    pub entry_window_start_et: NaiveTime,
+    #[serde(deserialize_with = "deserialize_naive_time")]
+    pub entry_window_end_et: NaiveTime,
 }
 
 impl Default for StrategyConfig {
     fn default() -> Self {
-        Self { roll_days_before_expiry: 8, short_window: 2, long_window: 3 }
+        Self {
+            roll_days_before_expiry: 8,
+            entry_model: FairValueGapEntryModel::StandardRetest,
+            min_gap_points: 2.0,
+            min_displacement_points: 4.0,
+            max_gap_age_bars: 12,
+            entry_level_ratio: 0.5,
+            setup_timeframe_minutes: 5,
+            confirmation_timeframe_minutes: 1,
+            entry_window_start_et: NaiveTime::from_hms_opt(9, 30, 0).expect("valid default time"),
+            entry_window_end_et: NaiveTime::from_hms_opt(11, 0, 0).expect("valid default time"),
+        }
     }
 }
 
@@ -198,7 +247,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::{AppConfig, SecretConfig};
+    use chrono::NaiveTime;
     use std::collections::HashMap;
+    use tradebot_strategy_sdk::FairValueGapEntryModel;
 
     #[test]
     fn parses_toml_overrides() {
@@ -217,8 +268,15 @@ mod tests {
 
             [strategy]
             roll_days_before_expiry = 6
-            short_window = 3
-            long_window = 8
+            entry_model = "inverse_retest"
+            min_gap_points = 1.5
+            min_displacement_points = 3.5
+            max_gap_age_bars = 10
+            entry_level_ratio = 0.25
+            setup_timeframe_minutes = 5
+            confirmation_timeframe_minutes = 1
+            entry_window_start_et = "09:30:00"
+            entry_window_end_et = "11:00:00"
 
             [risk]
             max_contracts = 2
@@ -231,8 +289,33 @@ mod tests {
 
         assert_eq!(config.storage.database_path.to_string_lossy(), "/tmp/custom.sqlite");
         assert_eq!(config.market_data.preferred_source, "databento_csv");
-        assert_eq!(config.strategy.long_window, 8);
+        assert_eq!(config.strategy.entry_model, FairValueGapEntryModel::InverseRetest);
+        assert_eq!(config.strategy.min_gap_points, 1.5);
+        assert_eq!(config.strategy.max_gap_age_bars, 10);
+        assert_eq!(config.strategy.setup_timeframe_minutes, 5);
+        assert_eq!(config.strategy.confirmation_timeframe_minutes, 1);
+        assert_eq!(
+            config.strategy.entry_window_start_et,
+            NaiveTime::from_hms_opt(9, 30, 0).unwrap()
+        );
+        assert_eq!(config.strategy.entry_window_end_et, NaiveTime::from_hms_opt(11, 0, 0).unwrap());
         assert_eq!(config.risk.max_contracts, 2);
+    }
+
+    #[test]
+    fn parses_primary_secondary_inverse_continuation_entry_model() {
+        let config = toml::from_str::<AppConfig>(
+            r#"
+            [strategy]
+            entry_model = "primary_respect_secondary_inverse_continuation"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.strategy.entry_model,
+            FairValueGapEntryModel::PrimaryRespectSecondaryInverseContinuation
+        );
     }
 
     #[test]
