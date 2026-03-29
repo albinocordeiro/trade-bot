@@ -39,15 +39,15 @@ impl SettingsField {
             Self::ExecutionMode => "Execution mode",
             Self::InitialBalance => "Initial balance",
             Self::OrderSize => "Order size (contracts)",
-            Self::StopLossPoints => "Stop loss (points)",
-            Self::TakeProfitPoints => "Take profit (points)",
+            Self::StopLossPoints => "Fallback stop (points)",
+            Self::TakeProfitPoints => "Fallback target (points)",
             Self::SlippagePoints => "Slippage (points/fill)",
             Self::CommissionPerContract => "Commission (per contract/fill)",
             Self::MaxContracts => "Max contracts",
             Self::DailyLossLimit => "Daily loss limit",
             Self::FlattenDeadlineUtc => "Flatten deadline (UTC)",
             Self::RequireDeliveryChannel => "Require delivery route",
-            Self::ApplyButton => "Apply settings",
+            Self::ApplyButton => "Apply replay settings",
         }
     }
 

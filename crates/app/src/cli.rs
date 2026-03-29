@@ -59,6 +59,29 @@ pub enum Command {
         #[arg(long, default_value_t = 1000)]
         playback_ms: u64,
     },
+    Paper {
+        #[command(subcommand)]
+        command: PaperCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PaperCommand {
+    Create {
+        #[arg(long)]
+        strategy_signature: String,
+        #[arg(long, value_enum)]
+        provider: Option<CliPaperProvider>,
+    },
+    List,
+    Status {
+        #[arg(long)]
+        session_id: Option<i64>,
+    },
+    Stop {
+        #[arg(long)]
+        session_id: i64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -89,4 +112,10 @@ impl From<CliTimeframe> for Timeframe {
             CliTimeframe::FiveMinutes => Timeframe::FiveMinutes,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum CliPaperProvider {
+    Unspecified,
+    Topstepx,
 }

@@ -1,9 +1,16 @@
 use chrono::{DateTime, NaiveTime, Utc};
 use crossterm::event::KeyCode;
+use serde::{Deserialize, Serialize};
+use tradebot_domain::SimulationSettings;
 use tradebot_storage::StoredRunSummary;
-use tradebot_strategy_sdk::{FairValueGapConfig, FairValueGapEntryModel};
+use tradebot_strategy_sdk::{
+    FairValueGapConfig, FairValueGapEntryModel, MovingAverageCrossoverConfig,
+    OpeningBoxRejectionConfig,
+};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+use crate::strategy_form::ReplayStrategyConfig;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum OptimizationMode {
     StrategyOnly,
     ExecutionAware,
@@ -42,7 +49,7 @@ impl OptimizationMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum OptimizationObjective {
     MostSignals,
     HighestValidationNetPnl,
@@ -82,7 +89,7 @@ impl OptimizationObjective {
                 "Not used in Strategy-only mode. Switch to Execution-aware to rank by validation trade success."
             }
             (OptimizationMode::ExecutionAware, Self::MostSignals) => {
-                "Ranks candidates by the largest number of validation-window signals under the current execution rules."
+                "Ranks candidates by the largest number of validation-window signals under the current execution rules. Because exits only matter indirectly here, stop-loss and take-profit values can drift toward fast-closing or asymmetric shapes. Use a PnL-based objective when you want exits optimized for profitability."
             }
             (OptimizationMode::ExecutionAware, Self::HighestValidationNetPnl) => {
                 "Ranks candidates by the highest validation-window net profit after simulated costs."
@@ -107,7 +114,60 @@ impl OptimizationObjective {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OptimizationCandidateBudget {
+    Ten,
+    Hundred,
+    Thousand,
+    TenThousand,
+    OneHundredThousand,
+    OneMillion,
+}
+
+impl OptimizationCandidateBudget {
+    pub const ALL: [OptimizationCandidateBudget; 6] = [
+        OptimizationCandidateBudget::Ten,
+        OptimizationCandidateBudget::Hundred,
+        OptimizationCandidateBudget::Thousand,
+        OptimizationCandidateBudget::TenThousand,
+        OptimizationCandidateBudget::OneHundredThousand,
+        OptimizationCandidateBudget::OneMillion,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ten => "10",
+            Self::Hundred => "100",
+            Self::Thousand => "1000",
+            Self::TenThousand => "10000",
+            Self::OneHundredThousand => "100000",
+            Self::OneMillion => "1000000",
+        }
+    }
+
+    pub fn count(self) -> usize {
+        match self {
+            Self::Ten => 10,
+            Self::Hundred => 100,
+            Self::Thousand => 1000,
+            Self::TenThousand => 10000,
+            Self::OneHundredThousand => 100_000,
+            Self::OneMillion => 1_000_000,
+        }
+    }
+
+    fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|candidate| *candidate == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    fn previous(self) -> Self {
+        let index = Self::ALL.iter().position(|candidate| *candidate == self).unwrap_or(0);
+        Self::ALL[(index + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptimizationFloatRange {
     pub min: f64,
     pub max: f64,
@@ -123,7 +183,7 @@ impl OptimizationFloatRange {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OptimizationIntegerRange {
     pub min: usize,
     pub max: usize,
@@ -139,10 +199,12 @@ impl OptimizationIntegerRange {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct OptimizationSearchSpace {
+    pub strategy_config: ReplayStrategyConfig,
     pub mode: OptimizationMode,
     pub objective: OptimizationObjective,
+    pub candidate_budget: OptimizationCandidateBudget,
     pub walk_forward_training_percent: usize,
     pub validation_slice_count: usize,
     pub min_validation_closed_trades: usize,
@@ -155,28 +217,194 @@ pub struct OptimizationSearchSpace {
     pub min_displacement_points: OptimizationFloatRange,
     pub max_gap_age_bars: OptimizationIntegerRange,
     pub entry_level_ratio: OptimizationFloatRange,
+    pub opening_box_breakout_buffer_points: OptimizationFloatRange,
+    pub opening_box_midpoint_tolerance_points: OptimizationFloatRange,
+    pub opening_box_rejection_wick_buffer_points: OptimizationFloatRange,
+    pub opening_box_max_retest_bars: OptimizationIntegerRange,
+    pub short_window: OptimizationIntegerRange,
+    pub long_window: OptimizationIntegerRange,
+    pub stop_loss_points: OptimizationFloatRange,
+    pub reward_multiple: OptimizationFloatRange,
 }
 
 impl OptimizationSearchSpace {
-    pub fn initial_guess_config(self) -> FairValueGapConfig {
-        FairValueGapConfig {
-            entry_model: self.entry_model,
-            min_gap_points: self.min_gap_points.guess.max(0.0),
-            min_displacement_points: self.min_displacement_points.guess.max(0.0),
-            max_gap_age_bars: self.max_gap_age_bars.guess.max(1),
-            entry_level_ratio: self.entry_level_ratio.guess.clamp(0.0, 1.0),
-            setup_timeframe_minutes: self.setup_timeframe_minutes.max(1),
-            confirmation_timeframe_minutes: self
-                .confirmation_timeframe_minutes
-                .max(1)
-                .min(self.setup_timeframe_minutes.max(1)),
-            entry_window_start_et: self.entry_window_start_et,
-            entry_window_end_et: self.entry_window_end_et,
+    pub fn initial_guess_config(self) -> ReplayStrategyConfig {
+        match self.strategy_config {
+            ReplayStrategyConfig::FairValueGap(_) => {
+                ReplayStrategyConfig::FairValueGap(FairValueGapConfig {
+                    entry_model: self.entry_model,
+                    min_gap_points: self.min_gap_points.guess.max(0.0),
+                    min_displacement_points: self.min_displacement_points.guess.max(0.0),
+                    max_gap_age_bars: self.max_gap_age_bars.guess.max(1),
+                    entry_level_ratio: self.entry_level_ratio.guess.clamp(0.0, 1.0),
+                    trade_management: tradebot_strategy_sdk::TradeManagementConfig {
+                        stop_loss_points: self.stop_loss_points.guess.max(0.0),
+                        reward_multiple: self.reward_multiple.guess.max(0.0),
+                    },
+                    setup_timeframe_minutes: self.setup_timeframe_minutes.max(1),
+                    confirmation_timeframe_minutes: self
+                        .confirmation_timeframe_minutes
+                        .max(1)
+                        .min(self.setup_timeframe_minutes.max(1)),
+                    entry_window_start_et: self.entry_window_start_et,
+                    entry_window_end_et: self.entry_window_end_et,
+                })
+            }
+            ReplayStrategyConfig::MovingAverageCrossover(_) => {
+                ReplayStrategyConfig::MovingAverageCrossover(MovingAverageCrossoverConfig {
+                    short_window: self.short_window.guess.max(1),
+                    long_window: self.long_window.guess.max(self.short_window.guess.max(1) + 1),
+                    trade_management: tradebot_strategy_sdk::TradeManagementConfig {
+                        stop_loss_points: self.stop_loss_points.guess.max(0.0),
+                        reward_multiple: self.reward_multiple.guess.max(0.0),
+                    },
+                })
+            }
+            ReplayStrategyConfig::OpeningBoxRejection(config) => {
+                ReplayStrategyConfig::OpeningBoxRejection(OpeningBoxRejectionConfig {
+                    breakout_buffer_points: self.opening_box_breakout_buffer_points.guess.max(0.0),
+                    midpoint_tolerance_points: self
+                        .opening_box_midpoint_tolerance_points
+                        .guess
+                        .max(0.0),
+                    rejection_wick_buffer_points: self
+                        .opening_box_rejection_wick_buffer_points
+                        .guess
+                        .max(0.0),
+                    max_retest_bars: self.opening_box_max_retest_bars.guess.max(1),
+                    minimum_reward_to_risk: config.minimum_reward_to_risk.max(2.0),
+                })
+            }
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize)]
+struct RawOptimizationSearchSpace {
+    strategy_config: ReplayStrategyConfig,
+    mode: OptimizationMode,
+    objective: OptimizationObjective,
+    candidate_budget: OptimizationCandidateBudget,
+    walk_forward_training_percent: usize,
+    validation_slice_count: usize,
+    min_validation_closed_trades: usize,
+    entry_model: FairValueGapEntryModel,
+    setup_timeframe_minutes: usize,
+    confirmation_timeframe_minutes: usize,
+    entry_window_start_et: NaiveTime,
+    entry_window_end_et: NaiveTime,
+    min_gap_points: OptimizationFloatRange,
+    min_displacement_points: OptimizationFloatRange,
+    max_gap_age_bars: OptimizationIntegerRange,
+    entry_level_ratio: OptimizationFloatRange,
+    opening_box_breakout_buffer_points: Option<OptimizationFloatRange>,
+    opening_box_midpoint_tolerance_points: Option<OptimizationFloatRange>,
+    opening_box_rejection_wick_buffer_points: Option<OptimizationFloatRange>,
+    opening_box_max_retest_bars: Option<OptimizationIntegerRange>,
+    short_window: OptimizationIntegerRange,
+    long_window: OptimizationIntegerRange,
+    stop_loss_points: OptimizationFloatRange,
+    reward_multiple: Option<OptimizationFloatRange>,
+    take_profit_points: Option<OptimizationFloatRange>,
+}
+
+impl<'de> Deserialize<'de> for OptimizationSearchSpace {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawOptimizationSearchSpace::deserialize(deserializer)?;
+        let opening_box_defaults = OpeningBoxRejectionConfig::default();
+        let reward_multiple = raw.reward_multiple.unwrap_or_else(|| {
+            raw.take_profit_points
+                .map(|take_profit_points| {
+                    legacy_reward_multiple_range(raw.stop_loss_points, take_profit_points)
+                })
+                .unwrap_or(OptimizationFloatRange {
+                    min: 0.75,
+                    max: 3.0,
+                    guess: tradebot_strategy_sdk::TradeManagementConfig::default().reward_multiple,
+                })
+        });
+
+        Ok(Self {
+            strategy_config: raw.strategy_config,
+            mode: raw.mode,
+            objective: raw.objective,
+            candidate_budget: raw.candidate_budget,
+            walk_forward_training_percent: raw.walk_forward_training_percent,
+            validation_slice_count: raw.validation_slice_count,
+            min_validation_closed_trades: raw.min_validation_closed_trades,
+            entry_model: raw.entry_model,
+            setup_timeframe_minutes: raw.setup_timeframe_minutes,
+            confirmation_timeframe_minutes: raw.confirmation_timeframe_minutes,
+            entry_window_start_et: raw.entry_window_start_et,
+            entry_window_end_et: raw.entry_window_end_et,
+            min_gap_points: raw.min_gap_points,
+            min_displacement_points: raw.min_displacement_points,
+            max_gap_age_bars: raw.max_gap_age_bars,
+            entry_level_ratio: raw.entry_level_ratio,
+            opening_box_breakout_buffer_points: raw.opening_box_breakout_buffer_points.unwrap_or(
+                OptimizationFloatRange {
+                    min: 0.0,
+                    max: 1.0,
+                    guess: opening_box_defaults.breakout_buffer_points,
+                },
+            ),
+            opening_box_midpoint_tolerance_points: raw
+                .opening_box_midpoint_tolerance_points
+                .unwrap_or(OptimizationFloatRange {
+                    min: 0.0,
+                    max: 1.5,
+                    guess: opening_box_defaults.midpoint_tolerance_points,
+                }),
+            opening_box_rejection_wick_buffer_points: raw
+                .opening_box_rejection_wick_buffer_points
+                .unwrap_or(OptimizationFloatRange {
+                    min: 0.0,
+                    max: 1.0,
+                    guess: opening_box_defaults.rejection_wick_buffer_points,
+                }),
+            opening_box_max_retest_bars: raw.opening_box_max_retest_bars.unwrap_or(
+                OptimizationIntegerRange {
+                    min: 4,
+                    max: 40,
+                    guess: opening_box_defaults.max_retest_bars,
+                },
+            ),
+            short_window: raw.short_window,
+            long_window: raw.long_window,
+            stop_loss_points: raw.stop_loss_points,
+            reward_multiple,
+        })
+    }
+}
+
+fn legacy_reward_multiple_range(
+    stop_loss_points: OptimizationFloatRange,
+    take_profit_points: OptimizationFloatRange,
+) -> OptimizationFloatRange {
+    let default_guess = tradebot_strategy_sdk::TradeManagementConfig::default().reward_multiple;
+    let (stop_min, stop_max) = stop_loss_points.normalized();
+    let (target_min, target_max) = take_profit_points.normalized();
+    let min = if stop_max > f64::EPSILON { (target_min.max(0.0) / stop_max).max(0.0) } else { 0.0 };
+    let max = if stop_min > f64::EPSILON {
+        (target_max.max(0.0) / stop_min).max(min)
+    } else if stop_max > f64::EPSILON {
+        (target_max.max(0.0) / stop_max).max(min)
+    } else {
+        default_guess.max(min)
+    };
+    let guess = if stop_loss_points.guess > f64::EPSILON {
+        (take_profit_points.guess.max(0.0) / stop_loss_points.guess).clamp(min, max.max(min))
+    } else {
+        default_guess.clamp(min, max.max(min))
+    };
+
+    OptimizationFloatRange { min, max: max.max(min), guess }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptimizationTradePreview {
     pub entry_time: String,
     pub contract: String,
@@ -185,24 +413,28 @@ pub struct OptimizationTradePreview {
     pub exit_reason: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptimizationSignalPreview {
     pub generated_at: String,
     pub side: String,
     pub rationale: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptimizationWindow {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     pub label: String,
+    #[serde(default)]
+    pub start_index: usize,
+    #[serde(default)]
+    pub end_index_exclusive: usize,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptimizationCandidate {
     pub training_rank: usize,
-    pub config: FairValueGapConfig,
+    pub config: ReplayStrategyConfig,
     pub score: f64,
     pub validation_score: f64,
     pub objective_value: f64,
@@ -221,13 +453,17 @@ pub struct OptimizationCandidate {
     pub average_trade_net_pnl: f64,
     pub saved_run_name: String,
     pub validation_run_name: String,
+    pub test_run_name: String,
     pub dominant_blocker: Option<String>,
     pub raw_signal_count: usize,
     pub validation_raw_signal_count: usize,
+    pub test_raw_signal_count: usize,
     pub recent_signals: Vec<OptimizationSignalPreview>,
     pub validation_recent_signals: Vec<OptimizationSignalPreview>,
+    pub test_recent_signals: Vec<OptimizationSignalPreview>,
     pub trade_preview: Vec<OptimizationTradePreview>,
     pub validation_trade_preview: Vec<OptimizationTradePreview>,
+    pub test_trade_preview: Vec<OptimizationTradePreview>,
     pub validation_realized_pnl: f64,
     pub validation_gross_realized_pnl: f64,
     pub validation_commissions_paid: f64,
@@ -249,6 +485,20 @@ pub struct OptimizationCandidate {
     pub validation_worst_slice_value: f64,
     pub min_validation_closed_trades: usize,
     pub validation_trade_floor_met: bool,
+    pub test_objective_value: f64,
+    pub test_realized_pnl: f64,
+    pub test_gross_realized_pnl: f64,
+    pub test_commissions_paid: f64,
+    pub test_max_drawdown: f64,
+    pub test_closed_trades: usize,
+    pub test_generated_signals: usize,
+    pub test_blocked_signals: usize,
+    pub test_win_rate: f64,
+    pub test_payoff_ratio: f64,
+    pub test_profit_factor: f64,
+    pub test_expectancy: f64,
+    pub test_average_trade_net_pnl: f64,
+    pub test_dominant_blocker: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -257,6 +507,7 @@ pub struct OptimizationOutcome {
     pub objective: OptimizationObjective,
     pub optimization_window: OptimizationWindow,
     pub validation_window: OptimizationWindow,
+    pub test_window: OptimizationWindow,
     pub candidates: Vec<OptimizationCandidate>,
     pub saved_runs: Vec<StoredRunSummary>,
 }
@@ -268,8 +519,74 @@ pub struct OptimizationProgress {
     pub status: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OptimizationSessionStatus {
+    Running,
+    Paused,
+    Completed,
+}
+
+impl OptimizationSessionStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OptimizationGenerationPoint {
+    pub generation: usize,
+    pub best_validation_score: f64,
+    pub median_validation_score: f64,
+    pub best_validation_objective: f64,
+    pub incumbent_validation_score: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OptimizationSessionSnapshot {
+    pub status: OptimizationSessionStatus,
+    pub root: String,
+    pub timeframe: String,
+    pub request_start: DateTime<Utc>,
+    pub request_end: DateTime<Utc>,
+    pub search_space: OptimizationSearchSpace,
+    pub simulation_settings: SimulationSettings,
+    pub optimization_window: OptimizationWindow,
+    pub validation_window: OptimizationWindow,
+    pub test_window: OptimizationWindow,
+    pub generation: usize,
+    pub generation_budget: usize,
+    pub generation_progress: usize,
+    pub total_evaluations: usize,
+    pub evaluations_per_second: f64,
+    pub survivor_budget: usize,
+    pub current_phase: String,
+    pub latest_status: String,
+    pub incumbent: Option<OptimizationCandidate>,
+    pub elite_candidates: Vec<OptimizationCandidate>,
+    pub convergence: Vec<OptimizationGenerationPoint>,
+}
+
+pub trait ReplayOptimizer {
+    fn snapshot(&self) -> Option<OptimizationSessionSnapshot>;
+
+    fn start_or_resume(
+        &mut self,
+        search_space: OptimizationSearchSpace,
+        simulation_settings: SimulationSettings,
+    ) -> anyhow::Result<OptimizationSessionSnapshot>;
+
+    fn pause(&mut self) -> anyhow::Result<OptimizationSessionSnapshot>;
+
+    fn step(&mut self) -> anyhow::Result<Option<OptimizationSessionSnapshot>>;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AppliedReplayFocus {
+    Test,
     Training,
     Validation,
 }
@@ -277,13 +594,15 @@ pub(crate) enum AppliedReplayFocus {
 impl AppliedReplayFocus {
     fn toggle(self) -> Self {
         match self {
-            Self::Training => Self::Validation,
+            Self::Test => Self::Validation,
             Self::Validation => Self::Training,
+            Self::Training => Self::Test,
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::Test => "test",
             Self::Training => "training",
             Self::Validation => "validation",
         }
@@ -294,9 +613,16 @@ impl AppliedReplayFocus {
 pub(crate) enum OptimizationField {
     Mode,
     Objective,
+    CandidateBudget,
     WalkForwardTrainingPercent,
     ValidationSliceCount,
     MinValidationClosedTrades,
+    ShortWindowMin,
+    ShortWindowMax,
+    ShortWindowGuess,
+    LongWindowMin,
+    LongWindowMax,
+    LongWindowGuess,
     MinGapMin,
     MinGapMax,
     MinGapGuess,
@@ -309,38 +635,43 @@ pub(crate) enum OptimizationField {
     EntryRatioMin,
     EntryRatioMax,
     EntryRatioGuess,
+    OpeningBoxBreakoutBufferMin,
+    OpeningBoxBreakoutBufferMax,
+    OpeningBoxBreakoutBufferGuess,
+    OpeningBoxMidpointToleranceMin,
+    OpeningBoxMidpointToleranceMax,
+    OpeningBoxMidpointToleranceGuess,
+    OpeningBoxWickBufferMin,
+    OpeningBoxWickBufferMax,
+    OpeningBoxWickBufferGuess,
+    OpeningBoxRetestBarsMin,
+    OpeningBoxRetestBarsMax,
+    OpeningBoxRetestBarsGuess,
+    StopLossMin,
+    StopLossMax,
+    StopLossGuess,
+    RewardMultipleMin,
+    RewardMultipleMax,
+    RewardMultipleGuess,
     OptimizeButton,
+    ReplayIncumbentButton,
 }
 
 impl OptimizationField {
-    const ALL: [OptimizationField; 18] = [
-        Self::Mode,
-        Self::Objective,
-        Self::WalkForwardTrainingPercent,
-        Self::ValidationSliceCount,
-        Self::MinValidationClosedTrades,
-        Self::MinGapMin,
-        Self::MinGapMax,
-        Self::MinGapGuess,
-        Self::MinDisplacementMin,
-        Self::MinDisplacementMax,
-        Self::MinDisplacementGuess,
-        Self::MaxGapAgeMin,
-        Self::MaxGapAgeMax,
-        Self::MaxGapAgeGuess,
-        Self::EntryRatioMin,
-        Self::EntryRatioMax,
-        Self::EntryRatioGuess,
-        Self::OptimizeButton,
-    ];
-
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Mode => "Optimization mode",
             Self::Objective => "Optimization objective",
+            Self::CandidateBudget => "Generation budget",
             Self::WalkForwardTrainingPercent => "Training split (%)",
             Self::ValidationSliceCount => "Validation slices",
             Self::MinValidationClosedTrades => "Min validation trades",
+            Self::ShortWindowMin => "Short window range start",
+            Self::ShortWindowMax => "Short window range end",
+            Self::ShortWindowGuess => "Short window initial guess",
+            Self::LongWindowMin => "Long window range start",
+            Self::LongWindowMax => "Long window range end",
+            Self::LongWindowGuess => "Long window initial guess",
             Self::MinGapMin => "Min gap range start",
             Self::MinGapMax => "Min gap range end",
             Self::MinGapGuess => "Min gap initial guess",
@@ -353,7 +684,26 @@ impl OptimizationField {
             Self::EntryRatioMin => "Entry ratio range start",
             Self::EntryRatioMax => "Entry ratio range end",
             Self::EntryRatioGuess => "Entry ratio initial guess",
+            Self::OpeningBoxBreakoutBufferMin => "Breakout buffer range start",
+            Self::OpeningBoxBreakoutBufferMax => "Breakout buffer range end",
+            Self::OpeningBoxBreakoutBufferGuess => "Breakout buffer initial guess",
+            Self::OpeningBoxMidpointToleranceMin => "Midpoint tolerance range start",
+            Self::OpeningBoxMidpointToleranceMax => "Midpoint tolerance range end",
+            Self::OpeningBoxMidpointToleranceGuess => "Midpoint tolerance initial guess",
+            Self::OpeningBoxWickBufferMin => "Rejection wick buffer range start",
+            Self::OpeningBoxWickBufferMax => "Rejection wick buffer range end",
+            Self::OpeningBoxWickBufferGuess => "Rejection wick buffer initial guess",
+            Self::OpeningBoxRetestBarsMin => "Max retest bars range start",
+            Self::OpeningBoxRetestBarsMax => "Max retest bars range end",
+            Self::OpeningBoxRetestBarsGuess => "Max retest bars initial guess",
+            Self::StopLossMin => "Stop loss range start",
+            Self::StopLossMax => "Stop loss range end",
+            Self::StopLossGuess => "Stop loss initial guess",
+            Self::RewardMultipleMin => "Reward multiple range start",
+            Self::RewardMultipleMax => "Reward multiple range end",
+            Self::RewardMultipleGuess => "Reward multiple initial guess",
             Self::OptimizeButton => "Optimize",
+            Self::ReplayIncumbentButton => "Replay incumbent",
         }
     }
 
@@ -365,14 +715,23 @@ impl OptimizationField {
         match self {
             Self::Mode => mode.description(),
             Self::Objective => objective.description(mode),
+            Self::CandidateBudget => {
+                "How many candidate parameter sets each evolutionary generation evaluates before breeding the next one."
+            }
             Self::WalkForwardTrainingPercent => {
-                "Percent of the selected replay range used to rank candidates before validating them on the remaining bars."
+                "Percent of the pre-test data reserved for training before the disjoint validation window ranks survivors."
             }
             Self::ValidationSliceCount => {
                 "How many consecutive slices the holdout window is broken into when judging stability."
             }
             Self::MinValidationClosedTrades => {
                 "Minimum number of closed validation trades required before an execution-aware candidate is treated as trustworthy."
+            }
+            Self::ShortWindowMin | Self::ShortWindowMax | Self::ShortWindowGuess => {
+                "Faster moving-average lookback. Keep it shorter than the long window so the crossover remains meaningful."
+            }
+            Self::LongWindowMin | Self::LongWindowMax | Self::LongWindowGuess => {
+                "Slower moving-average lookback. The optimizer will clamp it to stay above the short window."
             }
             Self::MinGapMin | Self::MinGapMax | Self::MinGapGuess => {
                 "Minimum gap size required to treat a three-candle imbalance as tradeable."
@@ -386,20 +745,39 @@ impl OptimizationField {
             Self::EntryRatioMin | Self::EntryRatioMax | Self::EntryRatioGuess => {
                 "Where the replay enters inside the gap: 0.0 near edge, 0.5 midpoint, 1.0 far edge."
             }
+            Self::OpeningBoxBreakoutBufferMin
+            | Self::OpeningBoxBreakoutBufferMax
+            | Self::OpeningBoxBreakoutBufferGuess => {
+                "Close distance beyond the 08:00-08:15 ET box required before the setup is considered a breakout."
+            }
+            Self::OpeningBoxMidpointToleranceMin
+            | Self::OpeningBoxMidpointToleranceMax
+            | Self::OpeningBoxMidpointToleranceGuess => {
+                "Touch allowance around the opening-box midpoint when waiting for the retest."
+            }
+            Self::OpeningBoxWickBufferMin
+            | Self::OpeningBoxWickBufferMax
+            | Self::OpeningBoxWickBufferGuess => {
+                "Extra stop buffer beyond the rejection wick after the midpoint retest."
+            }
+            Self::OpeningBoxRetestBarsMin
+            | Self::OpeningBoxRetestBarsMax
+            | Self::OpeningBoxRetestBarsGuess => {
+                "How many bars the strategy waits for a midpoint retest before the setup expires."
+            }
+            Self::StopLossMin | Self::StopLossMax | Self::StopLossGuess => {
+                "Strategy-owned stop distance in points. The optimizer persists exits as stop plus reward multiple, then derives the internal take-profit only when placing or simulating orders."
+            }
+            Self::RewardMultipleMin | Self::RewardMultipleMax | Self::RewardMultipleGuess => {
+                "Target distance expressed as a multiple of the stop. The optimizer keeps this multiple inside a health band so exits do not drift into pathological shapes."
+            }
             Self::OptimizeButton => {
-                "Runs a provisional search, ranks candidates, and lets you replay one on the chart for visual review."
+                "Starts a new evolutionary search or resumes the paused one. If you changed objective or ranges since the last pause, the optimizer starts fresh and only reuses the current winner/archive as breeding seeds."
+            }
+            Self::ReplayIncumbentButton => {
+                "Loads the current best validation-ranked candidate into Replay so you can inspect it on the held-out test window."
             }
         }
-    }
-
-    fn next(self) -> Self {
-        let index = Self::ALL.iter().position(|candidate| *candidate == self).unwrap_or(0);
-        Self::ALL[(index + 1) % Self::ALL.len()]
-    }
-
-    fn previous(self) -> Self {
-        let index = Self::ALL.iter().position(|candidate| *candidate == self).unwrap_or(0);
-        Self::ALL[(index + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 
     fn accepts_decimal(self) -> bool {
@@ -407,13 +785,24 @@ impl OptimizationField {
             self,
             Self::Mode
                 | Self::Objective
+                | Self::CandidateBudget
                 | Self::WalkForwardTrainingPercent
                 | Self::ValidationSliceCount
                 | Self::MinValidationClosedTrades
+                | Self::ShortWindowMin
+                | Self::ShortWindowMax
+                | Self::ShortWindowGuess
+                | Self::LongWindowMin
+                | Self::LongWindowMax
+                | Self::LongWindowGuess
                 | Self::MaxGapAgeMin
                 | Self::MaxGapAgeMax
                 | Self::MaxGapAgeGuess
+                | Self::OpeningBoxRetestBarsMin
+                | Self::OpeningBoxRetestBarsMax
+                | Self::OpeningBoxRetestBarsGuess
                 | Self::OptimizeButton
+                | Self::ReplayIncumbentButton
         )
     }
 }
@@ -429,14 +818,17 @@ pub(crate) struct OptimizationFieldView {
 pub(crate) enum OptimizationAction {
     None,
     Redraw,
-    RunOptimization(OptimizationSearchSpace),
-    ApplyOptimizedConfig(FairValueGapConfig),
+    StartOrResume(OptimizationSearchSpace),
+    PauseOptimization,
+    ApplyOptimizedConfig(ReplayStrategyConfig),
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct StrategyOptimizationState {
+    strategy_config: ReplayStrategyConfig,
     mode: OptimizationMode,
     objective: OptimizationObjective,
+    candidate_budget: OptimizationCandidateBudget,
     walk_forward_training_percent: usize,
     validation_slice_count: usize,
     min_validation_closed_trades: usize,
@@ -449,86 +841,116 @@ pub(crate) struct StrategyOptimizationState {
     min_displacement_points: OptimizationFloatRange,
     max_gap_age_bars: OptimizationIntegerRange,
     entry_level_ratio: OptimizationFloatRange,
+    opening_box_breakout_buffer_points: OptimizationFloatRange,
+    opening_box_midpoint_tolerance_points: OptimizationFloatRange,
+    opening_box_rejection_wick_buffer_points: OptimizationFloatRange,
+    opening_box_max_retest_bars: OptimizationIntegerRange,
+    short_window: OptimizationIntegerRange,
+    long_window: OptimizationIntegerRange,
+    stop_loss_points: OptimizationFloatRange,
+    reward_multiple: OptimizationFloatRange,
     selected_field: OptimizationField,
     edit_buffer: Option<String>,
     status_message: Option<String>,
-    optimization_window: Option<OptimizationWindow>,
-    validation_window: Option<OptimizationWindow>,
-    optimized_candidates: Vec<OptimizationCandidate>,
-    selected_candidate: usize,
-    running_progress: Option<OptimizationProgress>,
+    optimizer_session: Option<OptimizationSessionSnapshot>,
     applied_candidate: Option<OptimizationCandidate>,
     applied_replay_focus: AppliedReplayFocus,
 }
 
 impl StrategyOptimizationState {
-    pub(crate) fn new(config: FairValueGapConfig) -> Self {
-        Self {
+    pub(crate) fn new(config: ReplayStrategyConfig) -> Self {
+        let defaults = FairValueGapConfig::default();
+        let opening_box_defaults = OpeningBoxRejectionConfig::default();
+        let mut state = Self {
+            strategy_config: config,
             mode: OptimizationMode::StrategyOnly,
             objective: OptimizationObjective::MostSignals,
+            candidate_budget: OptimizationCandidateBudget::Thousand,
             walk_forward_training_percent: 70,
             validation_slice_count: 3,
             min_validation_closed_trades: 5,
-            entry_model: config.entry_model,
-            setup_timeframe_minutes: config.setup_timeframe_minutes.max(1),
-            confirmation_timeframe_minutes: config
-                .confirmation_timeframe_minutes
-                .max(1)
-                .min(config.setup_timeframe_minutes.max(1)),
-            entry_window_start_et: config.entry_window_start_et,
-            entry_window_end_et: config.entry_window_end_et,
+            entry_model: defaults.entry_model,
+            setup_timeframe_minutes: defaults.setup_timeframe_minutes.max(1),
+            confirmation_timeframe_minutes: defaults.confirmation_timeframe_minutes.max(1),
+            entry_window_start_et: defaults.entry_window_start_et,
+            entry_window_end_et: defaults.entry_window_end_et,
             min_gap_points: OptimizationFloatRange {
-                min: (config.min_gap_points * 0.5).max(0.0),
-                max: (config.min_gap_points * 1.5).max(config.min_gap_points + 0.5),
-                guess: config.min_gap_points,
+                min: 1.0,
+                max: 3.0,
+                guess: defaults.min_gap_points,
             },
             min_displacement_points: OptimizationFloatRange {
-                min: (config.min_displacement_points * 0.5).max(0.0),
-                max: (config.min_displacement_points * 1.5)
-                    .max(config.min_displacement_points + 0.5),
-                guess: config.min_displacement_points,
+                min: 2.0,
+                max: 6.0,
+                guess: defaults.min_displacement_points,
             },
             max_gap_age_bars: OptimizationIntegerRange {
-                min: (config.max_gap_age_bars / 2).max(1),
-                max: (config.max_gap_age_bars.saturating_mul(2)).max(config.max_gap_age_bars + 1),
-                guess: config.max_gap_age_bars,
+                min: 6,
+                max: 24,
+                guess: defaults.max_gap_age_bars,
             },
             entry_level_ratio: OptimizationFloatRange {
                 min: 0.0,
                 max: 1.0,
-                guess: config.entry_level_ratio.clamp(0.0, 1.0),
+                guess: defaults.entry_level_ratio,
             },
+            opening_box_breakout_buffer_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.0,
+                guess: opening_box_defaults.breakout_buffer_points,
+            },
+            opening_box_midpoint_tolerance_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.5,
+                guess: opening_box_defaults.midpoint_tolerance_points,
+            },
+            opening_box_rejection_wick_buffer_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.0,
+                guess: opening_box_defaults.rejection_wick_buffer_points,
+            },
+            opening_box_max_retest_bars: OptimizationIntegerRange {
+                min: 4,
+                max: 40,
+                guess: opening_box_defaults.max_retest_bars,
+            },
+            short_window: OptimizationIntegerRange { min: 2, max: 12, guess: 5 },
+            long_window: OptimizationIntegerRange { min: 5, max: 30, guess: 12 },
+            stop_loss_points: OptimizationFloatRange { min: 4.0, max: 16.0, guess: 8.0 },
+            reward_multiple: OptimizationFloatRange { min: 0.75, max: 3.0, guess: 1.5 },
             selected_field: OptimizationField::Mode,
             edit_buffer: None,
             status_message: None,
-            optimization_window: None,
-            validation_window: None,
-            optimized_candidates: Vec::new(),
-            selected_candidate: 0,
-            running_progress: None,
+            optimizer_session: None,
             applied_candidate: None,
-            applied_replay_focus: AppliedReplayFocus::Validation,
-        }
+            applied_replay_focus: AppliedReplayFocus::Test,
+        };
+        state.load_strategy_defaults(config);
+        state
+    }
+
+    pub(crate) fn strategy_config(&self) -> ReplayStrategyConfig {
+        self.strategy_config
     }
 
     pub(crate) fn is_editing(&self) -> bool {
         self.edit_buffer.is_some()
     }
 
-    pub(crate) fn has_modal(&self) -> bool {
-        !self.optimized_candidates.is_empty()
-    }
-
     pub(crate) fn is_running(&self) -> bool {
-        self.running_progress.is_some()
+        self.optimizer_session
+            .as_ref()
+            .is_some_and(|session| session.status == OptimizationSessionStatus::Running)
     }
 
     pub(crate) fn status_message(&self) -> Option<&str> {
-        self.status_message.as_deref()
+        self.status_message.as_deref().or_else(|| {
+            self.optimizer_session.as_ref().map(|session| session.latest_status.as_str())
+        })
     }
 
     pub(crate) fn field_views(&self) -> Vec<OptimizationFieldView> {
-        OptimizationField::ALL
+        self.visible_fields()
             .into_iter()
             .map(|field| OptimizationFieldView {
                 field,
@@ -555,19 +977,18 @@ impl StrategyOptimizationState {
     }
 
     pub(crate) fn optimized_candidates(&self) -> &[OptimizationCandidate] {
-        &self.optimized_candidates
+        self.optimizer_session
+            .as_ref()
+            .map(|session| session.elite_candidates.as_slice())
+            .unwrap_or(&[])
     }
 
-    pub(crate) fn running_progress(&self) -> Option<&OptimizationProgress> {
-        self.running_progress.as_ref()
+    pub(crate) fn incumbent_candidate(&self) -> Option<&OptimizationCandidate> {
+        self.optimizer_session.as_ref().and_then(|session| session.incumbent.as_ref())
     }
 
-    pub(crate) fn selected_candidate_index(&self) -> usize {
-        self.selected_candidate
-    }
-
-    pub(crate) fn selected_candidate(&self) -> Option<&OptimizationCandidate> {
-        self.optimized_candidates.get(self.selected_candidate)
+    pub(crate) fn optimizer_session(&self) -> Option<&OptimizationSessionSnapshot> {
+        self.optimizer_session.as_ref()
     }
 
     pub(crate) fn applied_candidate(&self) -> Option<&OptimizationCandidate> {
@@ -576,21 +997,28 @@ impl StrategyOptimizationState {
 
     pub(crate) fn clear_applied_candidate(&mut self) {
         self.applied_candidate = None;
-        self.applied_replay_focus = AppliedReplayFocus::Validation;
+        self.applied_replay_focus = AppliedReplayFocus::Test;
     }
 
     pub(crate) fn optimization_window_label(&self) -> &str {
-        self.optimization_window
+        self.optimizer_session
             .as_ref()
-            .map(|window| window.label.as_str())
+            .map(|session| session.optimization_window.label.as_str())
             .unwrap_or("Training window not set yet.")
     }
 
     pub(crate) fn validation_window_label(&self) -> &str {
-        self.validation_window
+        self.optimizer_session
             .as_ref()
-            .map(|window| window.label.as_str())
+            .map(|session| session.validation_window.label.as_str())
             .unwrap_or("Validation window not set yet.")
+    }
+
+    pub(crate) fn test_window_label(&self) -> &str {
+        self.optimizer_session
+            .as_ref()
+            .map(|session| session.test_window.label.as_str())
+            .unwrap_or("Test window not set yet.")
     }
 
     pub(crate) fn applied_replay_focus(&self) -> AppliedReplayFocus {
@@ -599,8 +1027,15 @@ impl StrategyOptimizationState {
 
     pub(crate) fn active_replay_window(&self) -> Option<&OptimizationWindow> {
         match self.applied_replay_focus {
-            AppliedReplayFocus::Training => self.optimization_window.as_ref(),
-            AppliedReplayFocus::Validation => self.validation_window.as_ref(),
+            AppliedReplayFocus::Test => {
+                self.optimizer_session.as_ref().map(|session| &session.test_window)
+            }
+            AppliedReplayFocus::Training => {
+                self.optimizer_session.as_ref().map(|session| &session.optimization_window)
+            }
+            AppliedReplayFocus::Validation => {
+                self.optimizer_session.as_ref().map(|session| &session.validation_window)
+            }
         }
     }
 
@@ -619,8 +1054,10 @@ impl StrategyOptimizationState {
 
     pub(crate) fn search_space(&self) -> OptimizationSearchSpace {
         OptimizationSearchSpace {
+            strategy_config: self.strategy_config,
             mode: self.mode,
             objective: self.objective,
+            candidate_budget: self.candidate_budget,
             walk_forward_training_percent: self.walk_forward_training_percent.clamp(10, 90),
             validation_slice_count: self.validation_slice_count.clamp(2, 6),
             min_validation_closed_trades: self.min_validation_closed_trades,
@@ -635,131 +1072,84 @@ impl StrategyOptimizationState {
             min_displacement_points: self.min_displacement_points,
             max_gap_age_bars: self.max_gap_age_bars,
             entry_level_ratio: self.entry_level_ratio,
+            opening_box_breakout_buffer_points: self.opening_box_breakout_buffer_points,
+            opening_box_midpoint_tolerance_points: self.opening_box_midpoint_tolerance_points,
+            opening_box_rejection_wick_buffer_points: self.opening_box_rejection_wick_buffer_points,
+            opening_box_max_retest_bars: self.opening_box_max_retest_bars,
+            short_window: self.short_window,
+            long_window: self.long_window,
+            stop_loss_points: self.stop_loss_points,
+            reward_multiple: self.reward_multiple,
         }
     }
 
-    pub(crate) fn set_results(&mut self, outcome: OptimizationOutcome) {
-        self.running_progress = None;
-        self.mode = outcome.mode;
-        self.objective = outcome.objective;
-        self.optimization_window = Some(outcome.optimization_window);
-        self.validation_window = Some(outcome.validation_window);
-        self.optimized_candidates = outcome.candidates;
-        self.selected_candidate = 0;
-
-        self.status_message = if self.optimized_candidates.is_empty() {
-            Some("No optimization candidates were produced from the current ranges.".to_string())
-        } else if self.optimized_candidates.iter().all(|candidate| candidate.raw_signal_count == 0)
-        {
-            Some(
-                "Optimization finished, but every candidate produced 0 strategy signals."
-                    .to_string(),
-            )
-        } else if self.mode == OptimizationMode::ExecutionAware
-            && self
-                .optimized_candidates
-                .iter()
-                .all(|candidate| candidate.generated_signals <= candidate.blocked_signals)
-        {
-            let blocker = self
-                .optimized_candidates
-                .iter()
-                .find_map(|candidate| candidate.dominant_blocker.as_deref())
-                .unwrap_or("no signal made it through the current guard");
-            Some(format!(
-                "Optimization finished, but every candidate produced 0 actionable signals. Main blocker: {blocker}."
-            ))
-        } else if self.mode == OptimizationMode::ExecutionAware
-            && self
-                .optimized_candidates
-                .iter()
-                .all(|candidate| !candidate.validation_trade_floor_met)
-        {
-            let floor = self
-                .optimized_candidates
-                .first()
-                .map(|candidate| candidate.min_validation_closed_trades)
-                .unwrap_or(0);
-            Some(format!(
-                "Optimization finished, but every candidate failed the validation trade floor of {floor} closed trades."
-            ))
-        } else {
-            Some(format!(
-                "Walk-forward optimization finished in '{}' mode. Review the ranked candidates and press Enter to replay one.",
-                self.mode.label(),
-            ))
-        };
+    pub(crate) fn load_optimizer_session(&mut self, snapshot: OptimizationSessionSnapshot) {
+        self.restore_search_space(snapshot.search_space);
+        self.status_message = None;
+        self.optimizer_session = Some(snapshot);
     }
 
     pub(crate) fn set_error(&mut self, error: impl Into<String>) {
-        self.running_progress = None;
-        self.optimized_candidates.clear();
-        self.selected_candidate = 0;
         self.status_message = Some(error.into());
     }
 
-    pub(crate) fn begin_optimization(&mut self, search_space: OptimizationSearchSpace) {
-        self.optimized_candidates.clear();
-        self.selected_candidate = 0;
-        self.running_progress = Some(OptimizationProgress {
-            completed_candidates: 0,
-            total_candidates: 0,
-            status: format!(
-                "Preparing {} optimization in '{}' mode.",
-                search_space.objective.label(),
-                search_space.mode.label()
-            ),
-        });
-        self.status_message = Some("Optimization started.".to_string());
-    }
-
-    pub(crate) fn update_progress(&mut self, progress: OptimizationProgress) {
-        self.running_progress = Some(progress);
-    }
-
-    pub(crate) fn apply_selected_config(&mut self, config: FairValueGapConfig) {
-        self.applied_candidate = self.optimized_candidates.get(self.selected_candidate).cloned();
-        self.applied_replay_focus = AppliedReplayFocus::Validation;
-        self.entry_model = config.entry_model;
-        self.setup_timeframe_minutes = config.setup_timeframe_minutes.max(1);
-        self.confirmation_timeframe_minutes =
-            config.confirmation_timeframe_minutes.max(1).min(self.setup_timeframe_minutes);
-        self.entry_window_start_et = config.entry_window_start_et;
-        self.entry_window_end_et = config.entry_window_end_et;
-        self.min_gap_points.guess = config.min_gap_points.max(0.0);
-        self.min_displacement_points.guess = config.min_displacement_points.max(0.0);
-        self.max_gap_age_bars.guess = config.max_gap_age_bars.max(1);
-        self.entry_level_ratio.guess = config.entry_level_ratio.clamp(0.0, 1.0);
-        self.optimized_candidates.clear();
-        self.selected_candidate = 0;
+    pub(crate) fn apply_incumbent_config(&mut self, config: ReplayStrategyConfig) {
+        self.applied_candidate = self.incumbent_candidate().cloned();
+        self.applied_replay_focus = AppliedReplayFocus::Test;
+        self.load_strategy_defaults(config);
         self.status_message =
-            Some("Loaded the selected candidate into Strategy and reset replay.".to_string());
+            Some("Loaded the current incumbent into Strategy and reset replay.".to_string());
     }
 
-    pub(crate) fn synchronize_timeframes(&mut self, config: FairValueGapConfig) {
-        self.entry_model = config.entry_model;
-        self.setup_timeframe_minutes = config.setup_timeframe_minutes.max(1);
-        self.confirmation_timeframe_minutes =
-            config.confirmation_timeframe_minutes.max(1).min(self.setup_timeframe_minutes);
-        self.entry_window_start_et = config.entry_window_start_et;
-        self.entry_window_end_et = config.entry_window_end_et;
+    pub(crate) fn replace_strategy(&mut self, config: ReplayStrategyConfig) {
+        self.clear_applied_candidate();
+        self.optimizer_session = None;
+        self.load_strategy_defaults(config);
+        self.status_message = Some(
+            "Strategy changed. The optimizer will start a fresh search from the new form values."
+                .to_string(),
+        );
+    }
+
+    pub(crate) fn synchronize_strategy(&mut self, config: ReplayStrategyConfig) {
+        self.clear_applied_candidate();
+        self.optimizer_session = None;
+        self.load_strategy_defaults(config);
+        self.status_message = Some(
+            "Strategy values changed. The next optimization run will seed from the updated form."
+                .to_string(),
+        );
+    }
+
+    pub(crate) fn has_incumbent(&self) -> bool {
+        self.incumbent_candidate().is_some()
     }
 
     pub(crate) fn handle_key(&mut self, key_code: KeyCode) -> OptimizationAction {
-        if self.has_modal() {
-            return self.handle_modal_key(key_code);
-        }
         if self.is_editing() {
             return self.handle_edit_key(key_code);
         }
 
         match key_code {
+            KeyCode::Char('s') => {
+                if self.is_running() {
+                    self.status_message =
+                        Some("Pausing optimizer after the current candidate.".to_string());
+                    OptimizationAction::PauseOptimization
+                } else {
+                    self.status_message = Some(format!(
+                        "Starting evolutionary search with {} evaluations per generation.",
+                        self.candidate_budget.count()
+                    ));
+                    OptimizationAction::StartOrResume(self.search_space())
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.selected_field = self.selected_field.previous();
+                self.selected_field = self.previous_visible_field();
                 OptimizationAction::Redraw
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.selected_field = self.selected_field.next();
+                self.selected_field = self.next_visible_field();
                 OptimizationAction::Redraw
             }
             KeyCode::Left if self.selected_field == OptimizationField::Mode => {
@@ -780,6 +1170,16 @@ impl StrategyOptimizationState {
             KeyCode::Right if self.selected_field == OptimizationField::Objective => {
                 self.objective = self.objective.next();
                 self.status_message = Some("Changed optimization objective.".to_string());
+                OptimizationAction::Redraw
+            }
+            KeyCode::Left if self.selected_field == OptimizationField::CandidateBudget => {
+                self.candidate_budget = self.candidate_budget.previous();
+                self.status_message = Some("Changed optimization candidate budget.".to_string());
+                OptimizationAction::Redraw
+            }
+            KeyCode::Right if self.selected_field == OptimizationField::CandidateBudget => {
+                self.candidate_budget = self.candidate_budget.next();
+                self.status_message = Some("Changed optimization candidate budget.".to_string());
                 OptimizationAction::Redraw
             }
             KeyCode::Left
@@ -829,10 +1229,25 @@ impl StrategyOptimizationState {
             KeyCode::Enter | KeyCode::Char('e') => {
                 if self.selected_field == OptimizationField::OptimizeButton {
                     self.status_message = Some(format!(
-                        "Evaluating provisional candidates in '{}' mode. Ranked results will appear shortly.",
+                        "Starting '{}' evolutionary search. Press s to pause and replay the incumbent.",
                         self.mode.label()
                     ));
-                    OptimizationAction::RunOptimization(self.search_space())
+                    OptimizationAction::StartOrResume(self.search_space())
+                } else if self.selected_field == OptimizationField::ReplayIncumbentButton {
+                    let Some(candidate) = self.incumbent_candidate() else {
+                        self.status_message =
+                            Some("No incumbent is available to replay yet.".to_string());
+                        return OptimizationAction::Redraw;
+                    };
+                    if self.is_running() {
+                        self.status_message = Some(
+                            "Pause the optimizer before replaying the current incumbent."
+                                .to_string(),
+                        );
+                        OptimizationAction::Redraw
+                    } else {
+                        OptimizationAction::ApplyOptimizedConfig(candidate.config)
+                    }
                 } else if self.selected_field == OptimizationField::Mode {
                     self.mode = self.mode.next();
                     self.status_message = Some("Changed optimization mode.".to_string());
@@ -840,6 +1255,11 @@ impl StrategyOptimizationState {
                 } else if self.selected_field == OptimizationField::Objective {
                     self.objective = self.objective.next();
                     self.status_message = Some("Changed optimization objective.".to_string());
+                    OptimizationAction::Redraw
+                } else if self.selected_field == OptimizationField::CandidateBudget {
+                    self.candidate_budget = self.candidate_budget.next();
+                    self.status_message =
+                        Some("Changed optimization candidate budget.".to_string());
                     OptimizationAction::Redraw
                 } else if self.selected_field == OptimizationField::WalkForwardTrainingPercent {
                     self.walk_forward_training_percent =
@@ -857,6 +1277,21 @@ impl StrategyOptimizationState {
                     self.status_message =
                         Some("Changed minimum validation trade count.".to_string());
                     OptimizationAction::Redraw
+                } else if self.selected_field == OptimizationField::ReplayIncumbentButton {
+                    let Some(candidate) = self.incumbent_candidate() else {
+                        self.status_message =
+                            Some("No incumbent is available to replay yet.".to_string());
+                        return OptimizationAction::Redraw;
+                    };
+                    if self.is_running() {
+                        self.status_message = Some(
+                            "Pause the optimizer before replaying the current incumbent."
+                                .to_string(),
+                        );
+                        OptimizationAction::Redraw
+                    } else {
+                        OptimizationAction::ApplyOptimizedConfig(candidate.config)
+                    }
                 } else {
                     self.edit_buffer = Some(String::new());
                     self.status_message = Some(
@@ -864,33 +1299,6 @@ impl StrategyOptimizationState {
                     );
                     OptimizationAction::Redraw
                 }
-            }
-            _ => OptimizationAction::None,
-        }
-    }
-
-    fn handle_modal_key(&mut self, key_code: KeyCode) -> OptimizationAction {
-        match key_code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.selected_candidate = self.selected_candidate.saturating_sub(1);
-                OptimizationAction::Redraw
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                let max_index = self.optimized_candidates.len().saturating_sub(1);
-                self.selected_candidate = (self.selected_candidate + 1).min(max_index);
-                OptimizationAction::Redraw
-            }
-            KeyCode::Enter => {
-                let Some(candidate) = self.optimized_candidates.get(self.selected_candidate) else {
-                    return OptimizationAction::None;
-                };
-                OptimizationAction::ApplyOptimizedConfig(candidate.config)
-            }
-            KeyCode::Esc => {
-                self.optimized_candidates.clear();
-                self.selected_candidate = 0;
-                self.status_message = Some("Closed optimization results.".to_string());
-                OptimizationAction::Redraw
             }
             _ => OptimizationAction::None,
         }
@@ -931,7 +1339,9 @@ impl StrategyOptimizationState {
         }
 
         let result: Result<(), String> = match self.selected_field {
-            OptimizationField::Mode | OptimizationField::Objective => Ok(()),
+            OptimizationField::Mode
+            | OptimizationField::Objective
+            | OptimizationField::CandidateBudget => Ok(()),
             OptimizationField::WalkForwardTrainingPercent => parse_usize(trimmed).map(|value| {
                 self.walk_forward_training_percent = value.clamp(10, 90);
             }),
@@ -940,6 +1350,24 @@ impl StrategyOptimizationState {
             }),
             OptimizationField::MinValidationClosedTrades => parse_usize(trimmed).map(|value| {
                 self.min_validation_closed_trades = value;
+            }),
+            OptimizationField::ShortWindowMin => parse_usize(trimmed).map(|value| {
+                self.short_window.min = value.max(1);
+            }),
+            OptimizationField::ShortWindowMax => parse_usize(trimmed).map(|value| {
+                self.short_window.max = value.max(1);
+            }),
+            OptimizationField::ShortWindowGuess => parse_usize(trimmed).map(|value| {
+                self.short_window.guess = value.max(1);
+            }),
+            OptimizationField::LongWindowMin => parse_usize(trimmed).map(|value| {
+                self.long_window.min = value.max(1);
+            }),
+            OptimizationField::LongWindowMax => parse_usize(trimmed).map(|value| {
+                self.long_window.max = value.max(1);
+            }),
+            OptimizationField::LongWindowGuess => parse_usize(trimmed).map(|value| {
+                self.long_window.guess = value.max(1);
             }),
             OptimizationField::MinGapMin => parse_float(trimmed).map(|value| {
                 self.min_gap_points.min = value.max(0.0);
@@ -977,7 +1405,67 @@ impl StrategyOptimizationState {
             OptimizationField::EntryRatioGuess => parse_float(trimmed).map(|value| {
                 self.entry_level_ratio.guess = value.clamp(0.0, 1.0);
             }),
-            OptimizationField::OptimizeButton => Ok(()),
+            OptimizationField::OpeningBoxBreakoutBufferMin => parse_float(trimmed).map(|value| {
+                self.opening_box_breakout_buffer_points.min = value.max(0.0);
+            }),
+            OptimizationField::OpeningBoxBreakoutBufferMax => parse_float(trimmed).map(|value| {
+                self.opening_box_breakout_buffer_points.max = value.max(0.0);
+            }),
+            OptimizationField::OpeningBoxBreakoutBufferGuess => parse_float(trimmed).map(|value| {
+                self.opening_box_breakout_buffer_points.guess = value.max(0.0);
+            }),
+            OptimizationField::OpeningBoxMidpointToleranceMin => {
+                parse_float(trimmed).map(|value| {
+                    self.opening_box_midpoint_tolerance_points.min = value.max(0.0);
+                })
+            }
+            OptimizationField::OpeningBoxMidpointToleranceMax => {
+                parse_float(trimmed).map(|value| {
+                    self.opening_box_midpoint_tolerance_points.max = value.max(0.0);
+                })
+            }
+            OptimizationField::OpeningBoxMidpointToleranceGuess => {
+                parse_float(trimmed).map(|value| {
+                    self.opening_box_midpoint_tolerance_points.guess = value.max(0.0);
+                })
+            }
+            OptimizationField::OpeningBoxWickBufferMin => parse_float(trimmed).map(|value| {
+                self.opening_box_rejection_wick_buffer_points.min = value.max(0.0);
+            }),
+            OptimizationField::OpeningBoxWickBufferMax => parse_float(trimmed).map(|value| {
+                self.opening_box_rejection_wick_buffer_points.max = value.max(0.0);
+            }),
+            OptimizationField::OpeningBoxWickBufferGuess => parse_float(trimmed).map(|value| {
+                self.opening_box_rejection_wick_buffer_points.guess = value.max(0.0);
+            }),
+            OptimizationField::OpeningBoxRetestBarsMin => parse_usize(trimmed).map(|value| {
+                self.opening_box_max_retest_bars.min = value.max(1);
+            }),
+            OptimizationField::OpeningBoxRetestBarsMax => parse_usize(trimmed).map(|value| {
+                self.opening_box_max_retest_bars.max = value.max(1);
+            }),
+            OptimizationField::OpeningBoxRetestBarsGuess => parse_usize(trimmed).map(|value| {
+                self.opening_box_max_retest_bars.guess = value.max(1);
+            }),
+            OptimizationField::StopLossMin => parse_float(trimmed).map(|value| {
+                self.stop_loss_points.min = value.max(0.0);
+            }),
+            OptimizationField::StopLossMax => parse_float(trimmed).map(|value| {
+                self.stop_loss_points.max = value.max(0.0);
+            }),
+            OptimizationField::StopLossGuess => parse_float(trimmed).map(|value| {
+                self.stop_loss_points.guess = value.max(0.0);
+            }),
+            OptimizationField::RewardMultipleMin => parse_float(trimmed).map(|value| {
+                self.reward_multiple.min = value.max(0.0);
+            }),
+            OptimizationField::RewardMultipleMax => parse_float(trimmed).map(|value| {
+                self.reward_multiple.max = value.max(0.0);
+            }),
+            OptimizationField::RewardMultipleGuess => parse_float(trimmed).map(|value| {
+                self.reward_multiple.guess = value.max(0.0);
+            }),
+            OptimizationField::OptimizeButton | OptimizationField::ReplayIncumbentButton => Ok(()),
         };
 
         match result {
@@ -1003,6 +1491,7 @@ impl StrategyOptimizationState {
         match field {
             OptimizationField::Mode => self.mode.label().to_string(),
             OptimizationField::Objective => self.objective.label().to_string(),
+            OptimizationField::CandidateBudget => self.candidate_budget.label().to_string(),
             OptimizationField::WalkForwardTrainingPercent => {
                 self.walk_forward_training_percent.to_string()
             }
@@ -1010,6 +1499,12 @@ impl StrategyOptimizationState {
             OptimizationField::MinValidationClosedTrades => {
                 self.min_validation_closed_trades.to_string()
             }
+            OptimizationField::ShortWindowMin => self.short_window.min.to_string(),
+            OptimizationField::ShortWindowMax => self.short_window.max.to_string(),
+            OptimizationField::ShortWindowGuess => self.short_window.guess.to_string(),
+            OptimizationField::LongWindowMin => self.long_window.min.to_string(),
+            OptimizationField::LongWindowMax => self.long_window.max.to_string(),
+            OptimizationField::LongWindowGuess => self.long_window.guess.to_string(),
             OptimizationField::MinGapMin => format!("{:.2}", self.min_gap_points.min),
             OptimizationField::MinGapMax => format!("{:.2}", self.min_gap_points.max),
             OptimizationField::MinGapGuess => format!("{:.2}", self.min_gap_points.guess),
@@ -1028,7 +1523,62 @@ impl StrategyOptimizationState {
             OptimizationField::EntryRatioMin => format!("{:.2}", self.entry_level_ratio.min),
             OptimizationField::EntryRatioMax => format!("{:.2}", self.entry_level_ratio.max),
             OptimizationField::EntryRatioGuess => format!("{:.2}", self.entry_level_ratio.guess),
-            OptimizationField::OptimizeButton => "[ optimize ]".to_string(),
+            OptimizationField::OpeningBoxBreakoutBufferMin => {
+                format!("{:.2}", self.opening_box_breakout_buffer_points.min)
+            }
+            OptimizationField::OpeningBoxBreakoutBufferMax => {
+                format!("{:.2}", self.opening_box_breakout_buffer_points.max)
+            }
+            OptimizationField::OpeningBoxBreakoutBufferGuess => {
+                format!("{:.2}", self.opening_box_breakout_buffer_points.guess)
+            }
+            OptimizationField::OpeningBoxMidpointToleranceMin => {
+                format!("{:.2}", self.opening_box_midpoint_tolerance_points.min)
+            }
+            OptimizationField::OpeningBoxMidpointToleranceMax => {
+                format!("{:.2}", self.opening_box_midpoint_tolerance_points.max)
+            }
+            OptimizationField::OpeningBoxMidpointToleranceGuess => {
+                format!("{:.2}", self.opening_box_midpoint_tolerance_points.guess)
+            }
+            OptimizationField::OpeningBoxWickBufferMin => {
+                format!("{:.2}", self.opening_box_rejection_wick_buffer_points.min)
+            }
+            OptimizationField::OpeningBoxWickBufferMax => {
+                format!("{:.2}", self.opening_box_rejection_wick_buffer_points.max)
+            }
+            OptimizationField::OpeningBoxWickBufferGuess => {
+                format!("{:.2}", self.opening_box_rejection_wick_buffer_points.guess)
+            }
+            OptimizationField::OpeningBoxRetestBarsMin => {
+                self.opening_box_max_retest_bars.min.to_string()
+            }
+            OptimizationField::OpeningBoxRetestBarsMax => {
+                self.opening_box_max_retest_bars.max.to_string()
+            }
+            OptimizationField::OpeningBoxRetestBarsGuess => {
+                self.opening_box_max_retest_bars.guess.to_string()
+            }
+            OptimizationField::StopLossMin => format!("{:.2}", self.stop_loss_points.min),
+            OptimizationField::StopLossMax => format!("{:.2}", self.stop_loss_points.max),
+            OptimizationField::StopLossGuess => format!("{:.2}", self.stop_loss_points.guess),
+            OptimizationField::RewardMultipleMin => format!("{:.2}", self.reward_multiple.min),
+            OptimizationField::RewardMultipleMax => format!("{:.2}", self.reward_multiple.max),
+            OptimizationField::RewardMultipleGuess => format!("{:.2}", self.reward_multiple.guess),
+            OptimizationField::OptimizeButton => {
+                if self.is_running() {
+                    "[ pause with s ]".to_string()
+                } else {
+                    "[ optimize / resume ]".to_string()
+                }
+            }
+            OptimizationField::ReplayIncumbentButton => {
+                if self.has_incumbent() {
+                    "[ replay incumbent ]".to_string()
+                } else {
+                    "[ replay incumbent unavailable ]".to_string()
+                }
+            }
         }
     }
 
@@ -1040,6 +1590,252 @@ impl StrategyOptimizationState {
         }
 
         true
+    }
+
+    fn visible_fields(&self) -> Vec<OptimizationField> {
+        let mut fields = vec![
+            OptimizationField::Mode,
+            OptimizationField::Objective,
+            OptimizationField::CandidateBudget,
+            OptimizationField::WalkForwardTrainingPercent,
+            OptimizationField::ValidationSliceCount,
+            OptimizationField::MinValidationClosedTrades,
+        ];
+
+        match self.strategy_config {
+            ReplayStrategyConfig::FairValueGap(_) => fields.extend([
+                OptimizationField::MinGapMin,
+                OptimizationField::MinGapMax,
+                OptimizationField::MinGapGuess,
+                OptimizationField::MinDisplacementMin,
+                OptimizationField::MinDisplacementMax,
+                OptimizationField::MinDisplacementGuess,
+                OptimizationField::MaxGapAgeMin,
+                OptimizationField::MaxGapAgeMax,
+                OptimizationField::MaxGapAgeGuess,
+                OptimizationField::EntryRatioMin,
+                OptimizationField::EntryRatioMax,
+                OptimizationField::EntryRatioGuess,
+            ]),
+            ReplayStrategyConfig::OpeningBoxRejection(_) => fields.extend([
+                OptimizationField::OpeningBoxBreakoutBufferMin,
+                OptimizationField::OpeningBoxBreakoutBufferMax,
+                OptimizationField::OpeningBoxBreakoutBufferGuess,
+                OptimizationField::OpeningBoxMidpointToleranceMin,
+                OptimizationField::OpeningBoxMidpointToleranceMax,
+                OptimizationField::OpeningBoxMidpointToleranceGuess,
+                OptimizationField::OpeningBoxWickBufferMin,
+                OptimizationField::OpeningBoxWickBufferMax,
+                OptimizationField::OpeningBoxWickBufferGuess,
+                OptimizationField::OpeningBoxRetestBarsMin,
+                OptimizationField::OpeningBoxRetestBarsMax,
+                OptimizationField::OpeningBoxRetestBarsGuess,
+            ]),
+            ReplayStrategyConfig::MovingAverageCrossover(_) => fields.extend([
+                OptimizationField::ShortWindowMin,
+                OptimizationField::ShortWindowMax,
+                OptimizationField::ShortWindowGuess,
+                OptimizationField::LongWindowMin,
+                OptimizationField::LongWindowMax,
+                OptimizationField::LongWindowGuess,
+            ]),
+        }
+
+        if !matches!(self.strategy_config, ReplayStrategyConfig::OpeningBoxRejection(_)) {
+            fields.extend([
+                OptimizationField::StopLossMin,
+                OptimizationField::StopLossMax,
+                OptimizationField::StopLossGuess,
+                OptimizationField::RewardMultipleMin,
+                OptimizationField::RewardMultipleMax,
+                OptimizationField::RewardMultipleGuess,
+            ]);
+        }
+
+        fields
+            .extend([OptimizationField::OptimizeButton, OptimizationField::ReplayIncumbentButton]);
+        fields
+    }
+
+    fn next_visible_field(&self) -> OptimizationField {
+        let visible = self.visible_fields();
+        let index =
+            visible.iter().position(|candidate| *candidate == self.selected_field).unwrap_or(0);
+        visible[(index + 1) % visible.len()]
+    }
+
+    fn previous_visible_field(&self) -> OptimizationField {
+        let visible = self.visible_fields();
+        let index =
+            visible.iter().position(|candidate| *candidate == self.selected_field).unwrap_or(0);
+        visible[(index + visible.len() - 1) % visible.len()]
+    }
+
+    fn restore_search_space(&mut self, search_space: OptimizationSearchSpace) {
+        self.strategy_config = search_space.strategy_config;
+        self.mode = search_space.mode;
+        self.objective = search_space.objective;
+        self.candidate_budget = search_space.candidate_budget;
+        self.walk_forward_training_percent =
+            search_space.walk_forward_training_percent.clamp(10, 90);
+        self.validation_slice_count = search_space.validation_slice_count.clamp(2, 6);
+        self.min_validation_closed_trades = search_space.min_validation_closed_trades;
+        self.entry_model = search_space.entry_model;
+        self.setup_timeframe_minutes = search_space.setup_timeframe_minutes.max(1);
+        self.confirmation_timeframe_minutes =
+            search_space.confirmation_timeframe_minutes.max(1).min(self.setup_timeframe_minutes);
+        self.entry_window_start_et = search_space.entry_window_start_et;
+        self.entry_window_end_et = search_space.entry_window_end_et;
+        self.min_gap_points = search_space.min_gap_points;
+        self.min_displacement_points = search_space.min_displacement_points;
+        self.max_gap_age_bars = search_space.max_gap_age_bars;
+        self.entry_level_ratio = search_space.entry_level_ratio;
+        self.opening_box_breakout_buffer_points = search_space.opening_box_breakout_buffer_points;
+        self.opening_box_midpoint_tolerance_points =
+            search_space.opening_box_midpoint_tolerance_points;
+        self.opening_box_rejection_wick_buffer_points =
+            search_space.opening_box_rejection_wick_buffer_points;
+        self.opening_box_max_retest_bars = search_space.opening_box_max_retest_bars;
+        self.short_window = search_space.short_window;
+        self.long_window = search_space.long_window;
+        self.stop_loss_points = search_space.stop_loss_points;
+        self.reward_multiple = search_space.reward_multiple;
+
+        if !self.visible_fields().contains(&self.selected_field) {
+            self.selected_field = OptimizationField::Mode;
+        }
+    }
+
+    fn load_strategy_defaults(&mut self, config: ReplayStrategyConfig) {
+        self.strategy_config = config;
+        match config {
+            ReplayStrategyConfig::FairValueGap(config) => {
+                self.entry_model = config.entry_model;
+                self.setup_timeframe_minutes = config.setup_timeframe_minutes.max(1);
+                self.confirmation_timeframe_minutes =
+                    config.confirmation_timeframe_minutes.max(1).min(self.setup_timeframe_minutes);
+                self.entry_window_start_et = config.entry_window_start_et;
+                self.entry_window_end_et = config.entry_window_end_et;
+                self.min_gap_points = OptimizationFloatRange {
+                    min: (config.min_gap_points * 0.5).max(0.0),
+                    max: (config.min_gap_points * 1.5).max(config.min_gap_points + 0.5),
+                    guess: config.min_gap_points,
+                };
+                self.min_displacement_points = OptimizationFloatRange {
+                    min: (config.min_displacement_points * 0.5).max(0.0),
+                    max: (config.min_displacement_points * 1.5)
+                        .max(config.min_displacement_points + 0.5),
+                    guess: config.min_displacement_points,
+                };
+                self.max_gap_age_bars = OptimizationIntegerRange {
+                    min: (config.max_gap_age_bars / 2).max(1),
+                    max: (config.max_gap_age_bars.saturating_mul(2))
+                        .max(config.max_gap_age_bars + 1),
+                    guess: config.max_gap_age_bars,
+                };
+                self.entry_level_ratio = OptimizationFloatRange {
+                    min: 0.0,
+                    max: 1.0,
+                    guess: config.entry_level_ratio.clamp(0.0, 1.0),
+                };
+                self.stop_loss_points = OptimizationFloatRange {
+                    min: (config.trade_management.stop_loss_points * 0.5).max(0.0),
+                    max: (config.trade_management.stop_loss_points * 1.5)
+                        .max(config.trade_management.stop_loss_points + 0.5),
+                    guess: config.trade_management.stop_loss_points,
+                };
+                self.reward_multiple = OptimizationFloatRange {
+                    min: (config.trade_management.reward_multiple() * 0.5).max(0.0),
+                    max: (config.trade_management.reward_multiple() * 1.5)
+                        .max(config.trade_management.reward_multiple() + 0.25),
+                    guess: config.trade_management.reward_multiple(),
+                };
+                self.selected_field = if matches!(
+                    self.selected_field,
+                    OptimizationField::ShortWindowMin
+                        | OptimizationField::ShortWindowMax
+                        | OptimizationField::ShortWindowGuess
+                        | OptimizationField::OpeningBoxBreakoutBufferMin
+                        | OptimizationField::OpeningBoxBreakoutBufferMax
+                        | OptimizationField::OpeningBoxBreakoutBufferGuess
+                        | OptimizationField::OpeningBoxMidpointToleranceMin
+                        | OptimizationField::OpeningBoxMidpointToleranceMax
+                        | OptimizationField::OpeningBoxMidpointToleranceGuess
+                        | OptimizationField::OpeningBoxWickBufferMin
+                        | OptimizationField::OpeningBoxWickBufferMax
+                        | OptimizationField::OpeningBoxWickBufferGuess
+                        | OptimizationField::OpeningBoxRetestBarsMin
+                        | OptimizationField::OpeningBoxRetestBarsMax
+                        | OptimizationField::OpeningBoxRetestBarsGuess
+                        | OptimizationField::LongWindowMin
+                        | OptimizationField::LongWindowMax
+                        | OptimizationField::LongWindowGuess
+                ) {
+                    OptimizationField::Mode
+                } else {
+                    self.selected_field
+                };
+            }
+            ReplayStrategyConfig::OpeningBoxRejection(config) => {
+                self.opening_box_breakout_buffer_points = OptimizationFloatRange {
+                    min: (config.breakout_buffer_points * 0.5).max(0.0),
+                    max: (config.breakout_buffer_points * 2.0)
+                        .max(config.breakout_buffer_points + 0.1),
+                    guess: config.breakout_buffer_points,
+                };
+                self.opening_box_midpoint_tolerance_points = OptimizationFloatRange {
+                    min: (config.midpoint_tolerance_points * 0.5).max(0.0),
+                    max: (config.midpoint_tolerance_points * 2.0)
+                        .max(config.midpoint_tolerance_points + 0.1),
+                    guess: config.midpoint_tolerance_points,
+                };
+                self.opening_box_rejection_wick_buffer_points = OptimizationFloatRange {
+                    min: (config.rejection_wick_buffer_points * 0.5).max(0.0),
+                    max: (config.rejection_wick_buffer_points * 2.0)
+                        .max(config.rejection_wick_buffer_points + 0.1),
+                    guess: config.rejection_wick_buffer_points,
+                };
+                self.opening_box_max_retest_bars = OptimizationIntegerRange {
+                    min: (config.max_retest_bars / 2).max(1),
+                    max: (config.max_retest_bars.saturating_mul(2)).max(config.max_retest_bars + 1),
+                    guess: config.max_retest_bars.max(1),
+                };
+                self.selected_field = if self.visible_fields().contains(&self.selected_field) {
+                    self.selected_field
+                } else {
+                    OptimizationField::Mode
+                };
+            }
+            ReplayStrategyConfig::MovingAverageCrossover(config) => {
+                self.short_window = OptimizationIntegerRange {
+                    min: (config.short_window / 2).max(1),
+                    max: (config.short_window.saturating_mul(2)).max(config.short_window + 1),
+                    guess: config.short_window,
+                };
+                self.long_window = OptimizationIntegerRange {
+                    min: (config.long_window / 2).max(config.short_window + 1),
+                    max: (config.long_window.saturating_mul(2)).max(config.long_window + 1),
+                    guess: config.long_window.max(config.short_window + 1),
+                };
+                self.stop_loss_points = OptimizationFloatRange {
+                    min: (config.trade_management.stop_loss_points * 0.5).max(0.0),
+                    max: (config.trade_management.stop_loss_points * 1.5)
+                        .max(config.trade_management.stop_loss_points + 0.5),
+                    guess: config.trade_management.stop_loss_points,
+                };
+                self.reward_multiple = OptimizationFloatRange {
+                    min: (config.trade_management.reward_multiple() * 0.5).max(0.0),
+                    max: (config.trade_management.reward_multiple() * 1.5)
+                        .max(config.trade_management.reward_multiple() + 0.25),
+                    guess: config.trade_management.reward_multiple(),
+                };
+                self.selected_field = if self.visible_fields().contains(&self.selected_field) {
+                    self.selected_field
+                } else {
+                    OptimizationField::Mode
+                };
+            }
+        }
     }
 }
 
@@ -1054,37 +1850,46 @@ fn parse_usize(raw: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        OptimizationAction, OptimizationCandidate, OptimizationField, OptimizationMode,
-        OptimizationObjective, OptimizationOutcome, OptimizationSignalPreview,
+        OptimizationAction, OptimizationCandidate, OptimizationCandidateBudget, OptimizationField,
+        OptimizationGenerationPoint, OptimizationMode, OptimizationObjective,
+        OptimizationSessionSnapshot, OptimizationSessionStatus, OptimizationSignalPreview,
         OptimizationTradePreview, OptimizationWindow, StrategyOptimizationState,
     };
+    use crate::strategy_form::ReplayStrategyConfig;
     use chrono::{TimeZone, Utc};
     use crossterm::event::KeyCode;
-    use tradebot_strategy_sdk::{FairValueGapConfig, FairValueGapEntryModel};
+    use tradebot_domain::SimulationSettings;
+    use tradebot_strategy_sdk::{
+        FairValueGapConfig, FairValueGapEntryModel, MovingAverageCrossoverConfig,
+    };
 
     #[test]
     fn optimize_button_returns_search_space_with_mode_and_objective() {
-        let mut state = StrategyOptimizationState::new(FairValueGapConfig::default());
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
 
+        state.selected_field = OptimizationField::Mode;
         state.handle_key(KeyCode::Enter);
         assert_eq!(state.mode(), OptimizationMode::ExecutionAware);
-        state.handle_key(KeyCode::Down);
+        state.selected_field = OptimizationField::Objective;
         state.handle_key(KeyCode::Right);
         assert_eq!(state.objective(), OptimizationObjective::HighestValidationNetPnl);
 
-        state.handle_key(KeyCode::Down);
+        state.selected_field = OptimizationField::WalkForwardTrainingPercent;
         state.handle_key(KeyCode::Enter);
-        state.handle_key(KeyCode::Down);
+        state.selected_field = OptimizationField::ValidationSliceCount;
         state.handle_key(KeyCode::Enter);
-        state.handle_key(KeyCode::Down);
+        state.selected_field = OptimizationField::MinValidationClosedTrades;
         state.handle_key(KeyCode::Enter);
 
         state.selected_field = OptimizationField::OptimizeButton;
 
         match state.handle_key(KeyCode::Enter) {
-            OptimizationAction::RunOptimization(search_space) => {
+            OptimizationAction::StartOrResume(search_space) => {
                 assert_eq!(search_space.mode, OptimizationMode::ExecutionAware);
                 assert_eq!(search_space.objective, OptimizationObjective::HighestValidationNetPnl);
+                assert_eq!(search_space.candidate_budget, OptimizationCandidateBudget::Thousand);
                 assert_eq!(search_space.walk_forward_training_percent, 75);
                 assert_eq!(search_space.validation_slice_count, 4);
                 assert_eq!(search_space.min_validation_closed_trades, 6);
@@ -1107,189 +1912,46 @@ mod tests {
     }
 
     #[test]
-    fn selected_candidate_is_applied_from_modal() {
-        let mut state = StrategyOptimizationState::new(FairValueGapConfig::default());
-        state.set_results(OptimizationOutcome {
-            mode: OptimizationMode::StrategyOnly,
-            objective: OptimizationObjective::MostSignals,
-            optimization_window: OptimizationWindow {
-                start: Utc.with_ymd_and_hms(2026, 3, 1, 9, 30, 0).unwrap(),
-                end: Utc.with_ymd_and_hms(2026, 3, 7, 15, 59, 0).unwrap(),
-                label: "2026-03-01 09:30 -> 2026-03-07 15:59".to_string(),
-            },
-            validation_window: OptimizationWindow {
-                start: Utc.with_ymd_and_hms(2026, 3, 8, 9, 30, 0).unwrap(),
-                end: Utc.with_ymd_and_hms(2026, 3, 9, 15, 59, 0).unwrap(),
-                label: "2026-03-08 09:30 -> 2026-03-09 15:59".to_string(),
-            },
-            candidates: vec![OptimizationCandidate {
-                training_rank: 1,
-                config: FairValueGapConfig {
-                    entry_model: FairValueGapEntryModel::InverseRetest,
-                    min_gap_points: 3.5,
-                    min_displacement_points: 7.0,
-                    max_gap_age_bars: 12,
-                    entry_level_ratio: 0.25,
-                    setup_timeframe_minutes: 5,
-                    confirmation_timeframe_minutes: 1,
-                    entry_window_start_et: chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
-                    entry_window_end_et: chrono::NaiveTime::from_hms_opt(11, 0, 0).unwrap(),
-                },
-                score: 42.0,
-                validation_score: 21.0,
-                objective_value: 42.0,
-                validation_objective_value: 18.0,
-                realized_pnl: 0.0,
-                gross_realized_pnl: 0.0,
-                commissions_paid: 0.0,
-                max_drawdown: 0.0,
-                closed_trades: 0,
-                generated_signals: 5,
-                blocked_signals: 5,
-                win_rate: 0.0,
-                payoff_ratio: 0.0,
-                profit_factor: 0.0,
-                expectancy: 0.0,
-                average_trade_net_pnl: 0.0,
-                saved_run_name: "demo".to_string(),
-                validation_run_name: "demo-validation".to_string(),
-                dominant_blocker: Some("flatten deadline reached".to_string()),
-                raw_signal_count: 8,
-                validation_raw_signal_count: 3,
-                recent_signals: vec![OptimizationSignalPreview {
-                    generated_at: "2026-03-09 14:00".to_string(),
-                    side: "Long".to_string(),
-                    rationale: "fvg_retest".to_string(),
-                }],
-                validation_recent_signals: vec![OptimizationSignalPreview {
-                    generated_at: "2026-03-10 10:00".to_string(),
-                    side: "Short".to_string(),
-                    rationale: "fvg_retest".to_string(),
-                }],
-                trade_preview: vec![OptimizationTradePreview {
-                    entry_time: "2026-03-09 14:00".to_string(),
-                    contract: "MESH26".to_string(),
-                    side: "Long".to_string(),
-                    realized_pnl: 18.0,
-                    exit_reason: "take profit".to_string(),
-                }],
-                validation_trade_preview: vec![OptimizationTradePreview {
-                    entry_time: "2026-03-10 10:00".to_string(),
-                    contract: "MESH26".to_string(),
-                    side: "Short".to_string(),
-                    realized_pnl: -6.0,
-                    exit_reason: "stop loss".to_string(),
-                }],
-                validation_realized_pnl: 0.0,
-                validation_gross_realized_pnl: 0.0,
-                validation_commissions_paid: 0.0,
-                validation_max_drawdown: 0.0,
-                validation_closed_trades: 0,
-                validation_generated_signals: 2,
-                validation_blocked_signals: 2,
-                validation_win_rate: 0.0,
-                validation_payoff_ratio: 0.0,
-                validation_profit_factor: 0.0,
-                validation_expectancy: 0.0,
-                validation_average_trade_net_pnl: 0.0,
-                validation_dominant_blocker: Some("flatten deadline reached".to_string()),
-                validation_slice_count: 3,
-                validation_supporting_slices: 1,
-                validation_weak_slices: 2,
-                validation_stability_score: 41.0,
-                validation_best_slice_value: 2.0,
-                validation_worst_slice_value: 0.0,
-                min_validation_closed_trades: 5,
-                validation_trade_floor_met: false,
-            }],
-            saved_runs: Vec::new(),
-        });
+    fn replay_incumbent_button_applies_current_incumbent() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+        state.load_optimizer_session(sample_session(OptimizationSessionStatus::Paused));
+        state.selected_field = OptimizationField::ReplayIncumbentButton;
 
         match state.handle_key(KeyCode::Enter) {
             OptimizationAction::ApplyOptimizedConfig(config) => {
-                assert_eq!(config.min_gap_points, 3.5);
-                assert_eq!(config.entry_model, FairValueGapEntryModel::InverseRetest);
-                state.apply_selected_config(config);
-                assert!(!state.has_modal());
+                match config {
+                    ReplayStrategyConfig::FairValueGap(config) => {
+                        assert_eq!(config.min_gap_points, 3.5);
+                        assert_eq!(config.entry_model, FairValueGapEntryModel::InverseRetest);
+                    }
+                    _ => panic!("expected fair value gap candidate"),
+                }
+                state.apply_incumbent_config(config);
+                assert!(state.applied_candidate().is_some());
             }
             other => panic!("unexpected action: {other:?}"),
         }
     }
 
     #[test]
-    fn applied_candidate_defaults_to_validation_and_toggles_to_training() {
-        let mut state = StrategyOptimizationState::new(FairValueGapConfig::default());
-        state.set_results(OptimizationOutcome {
-            mode: OptimizationMode::StrategyOnly,
-            objective: OptimizationObjective::MostSignals,
-            optimization_window: OptimizationWindow {
-                start: Utc.with_ymd_and_hms(2026, 3, 1, 9, 30, 0).unwrap(),
-                end: Utc.with_ymd_and_hms(2026, 3, 7, 15, 59, 0).unwrap(),
-                label: "train".to_string(),
-            },
-            validation_window: OptimizationWindow {
-                start: Utc.with_ymd_and_hms(2026, 3, 8, 9, 30, 0).unwrap(),
-                end: Utc.with_ymd_and_hms(2026, 3, 9, 15, 59, 0).unwrap(),
-                label: "validate".to_string(),
-            },
-            candidates: vec![OptimizationCandidate {
-                training_rank: 1,
-                config: FairValueGapConfig::default(),
-                score: 10.0,
-                validation_score: 8.0,
-                objective_value: 10.0,
-                validation_objective_value: 8.0,
-                realized_pnl: 0.0,
-                gross_realized_pnl: 0.0,
-                commissions_paid: 0.0,
-                max_drawdown: 0.0,
-                closed_trades: 0,
-                generated_signals: 0,
-                blocked_signals: 0,
-                win_rate: 0.0,
-                payoff_ratio: 0.0,
-                profit_factor: 0.0,
-                expectancy: 0.0,
-                average_trade_net_pnl: 0.0,
-                saved_run_name: "demo".to_string(),
-                validation_run_name: "demo-validation".to_string(),
-                dominant_blocker: None,
-                raw_signal_count: 5,
-                validation_raw_signal_count: 4,
-                recent_signals: Vec::new(),
-                validation_recent_signals: Vec::new(),
-                trade_preview: Vec::new(),
-                validation_trade_preview: Vec::new(),
-                validation_realized_pnl: 0.0,
-                validation_gross_realized_pnl: 0.0,
-                validation_commissions_paid: 0.0,
-                validation_max_drawdown: 0.0,
-                validation_closed_trades: 0,
-                validation_generated_signals: 0,
-                validation_blocked_signals: 0,
-                validation_win_rate: 0.0,
-                validation_payoff_ratio: 0.0,
-                validation_profit_factor: 0.0,
-                validation_expectancy: 0.0,
-                validation_average_trade_net_pnl: 0.0,
-                validation_dominant_blocker: None,
-                validation_slice_count: 3,
-                validation_supporting_slices: 2,
-                validation_weak_slices: 1,
-                validation_stability_score: 72.0,
-                validation_best_slice_value: 3.0,
-                validation_worst_slice_value: 1.0,
-                min_validation_closed_trades: 5,
-                validation_trade_floor_met: false,
-            }],
-            saved_runs: Vec::new(),
-        });
+    fn applied_candidate_defaults_to_test_and_cycles_windows() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+        state.load_optimizer_session(sample_session(OptimizationSessionStatus::Paused));
 
+        state.selected_field = OptimizationField::ReplayIncumbentButton;
         let config = match state.handle_key(KeyCode::Enter) {
             OptimizationAction::ApplyOptimizedConfig(config) => config,
             other => panic!("unexpected action: {other:?}"),
         };
-        state.apply_selected_config(config);
+        state.apply_incumbent_config(config);
+        assert_eq!(state.applied_replay_focus().label(), "test");
+        assert_eq!(state.active_replay_window().map(|window| window.label.as_str()), Some("test"));
+
+        assert!(state.toggle_applied_replay_focus());
         assert_eq!(state.applied_replay_focus().label(), "validation");
         assert_eq!(
             state.active_replay_window().map(|window| window.label.as_str()),
@@ -1299,24 +1961,281 @@ mod tests {
         assert!(state.toggle_applied_replay_focus());
         assert_eq!(state.applied_replay_focus().label(), "training");
         assert_eq!(state.active_replay_window().map(|window| window.label.as_str()), Some("train"));
+
+        assert!(state.toggle_applied_replay_focus());
+        assert_eq!(state.applied_replay_focus().label(), "test");
+        assert_eq!(state.active_replay_window().map(|window| window.label.as_str()), Some("test"));
     }
 
     #[test]
-    fn progress_state_is_set_while_optimization_is_running() {
-        let mut state = StrategyOptimizationState::new(FairValueGapConfig::default());
-        let search_space = state.search_space();
+    fn running_session_turns_s_into_pause_action() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+        state.load_optimizer_session(sample_session(OptimizationSessionStatus::Running));
 
-        state.begin_optimization(search_space);
-        assert!(state.is_running());
+        assert!(matches!(
+            state.handle_key(KeyCode::Char('s')),
+            OptimizationAction::PauseOptimization
+        ));
+    }
 
-        state.update_progress(super::OptimizationProgress {
-            completed_candidates: 2,
-            total_candidates: 12,
-            status: "Evaluating candidate 2/12".to_string(),
-        });
+    #[test]
+    fn moving_average_optimization_builds_crossover_candidates() {
+        let mut state = StrategyOptimizationState::new(
+            ReplayStrategyConfig::MovingAverageCrossover(MovingAverageCrossoverConfig {
+                short_window: 9,
+                long_window: 21,
+                trade_management: tradebot_strategy_sdk::TradeManagementConfig::default(),
+            }),
+        );
+        state.selected_field = OptimizationField::OptimizeButton;
 
-        let progress = state.running_progress().expect("progress should be present");
-        assert_eq!(progress.completed_candidates, 2);
-        assert_eq!(progress.total_candidates, 12);
+        match state.handle_key(KeyCode::Enter) {
+            OptimizationAction::StartOrResume(search_space) => {
+                assert!(matches!(
+                    search_space.initial_guess_config(),
+                    ReplayStrategyConfig::MovingAverageCrossover(_)
+                ));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn candidate_budget_defaults_to_one_thousand_and_cycles() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+
+        assert_eq!(state.search_space().candidate_budget, OptimizationCandidateBudget::Thousand);
+
+        state.selected_field = OptimizationField::CandidateBudget;
+        state.handle_key(KeyCode::Right);
+        assert_eq!(state.search_space().candidate_budget, OptimizationCandidateBudget::TenThousand);
+
+        state.handle_key(KeyCode::Left);
+        assert_eq!(state.search_space().candidate_budget, OptimizationCandidateBudget::Thousand);
+    }
+
+    #[test]
+    fn loading_optimizer_session_preserves_exact_search_ranges() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+        let mut session = sample_session(OptimizationSessionStatus::Paused);
+        session.search_space.min_gap_points =
+            super::OptimizationFloatRange { min: 0.6, max: 1.81, guess: 1.21 };
+        session.search_space.min_displacement_points =
+            super::OptimizationFloatRange { min: 1.61, max: 4.82, guess: 3.21 };
+        session.search_space.max_gap_age_bars =
+            super::OptimizationIntegerRange { min: 35, max: 140, guess: 70 };
+        session.search_space.entry_level_ratio =
+            super::OptimizationFloatRange { min: 0.0, max: 1.0, guess: 0.76 };
+        session.search_space.stop_loss_points =
+            super::OptimizationFloatRange { min: 10.34, max: 35.03, guess: 20.69 };
+        session.search_space.reward_multiple =
+            super::OptimizationFloatRange { min: 0.75, max: 1.25, guess: 0.92 };
+
+        state.load_optimizer_session(session.clone());
+
+        let restored = state.search_space();
+        assert_eq!(restored.min_gap_points, session.search_space.min_gap_points);
+        assert_eq!(restored.min_displacement_points, session.search_space.min_displacement_points);
+        assert_eq!(restored.max_gap_age_bars, session.search_space.max_gap_age_bars);
+        assert_eq!(restored.entry_level_ratio, session.search_space.entry_level_ratio);
+        assert_eq!(restored.stop_loss_points, session.search_space.stop_loss_points);
+        assert_eq!(restored.reward_multiple, session.search_space.reward_multiple);
+    }
+
+    #[test]
+    fn legacy_take_profit_search_ranges_deserialize_into_reward_multiple_ranges() {
+        let search_space = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ))
+        .search_space();
+        let mut payload =
+            serde_json::to_value(search_space).expect("search space should serialize");
+        let object =
+            payload.as_object_mut().expect("serialized search space should be a JSON object");
+        object.remove("reward_multiple");
+        object.insert(
+            "take_profit_points".to_string(),
+            serde_json::json!({
+                "min": 6.0,
+                "max": 18.0,
+                "guess": 12.0
+            }),
+        );
+
+        let restored: super::OptimizationSearchSpace =
+            serde_json::from_value(payload).expect("legacy take-profit ranges should deserialize");
+
+        assert_eq!(restored.reward_multiple.guess, 1.5);
+        assert_eq!(restored.reward_multiple.min, 0.5);
+        assert_eq!(restored.reward_multiple.max, 4.5);
+    }
+
+    fn sample_session(status: OptimizationSessionStatus) -> OptimizationSessionSnapshot {
+        let candidate = OptimizationCandidate {
+            training_rank: 1,
+            config: ReplayStrategyConfig::FairValueGap(FairValueGapConfig {
+                entry_model: FairValueGapEntryModel::InverseRetest,
+                min_gap_points: 3.5,
+                min_displacement_points: 7.0,
+                max_gap_age_bars: 12,
+                entry_level_ratio: 0.25,
+                setup_timeframe_minutes: 5,
+                confirmation_timeframe_minutes: 1,
+                entry_window_start_et: chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+                entry_window_end_et: chrono::NaiveTime::from_hms_opt(11, 0, 0).unwrap(),
+                trade_management: tradebot_strategy_sdk::TradeManagementConfig::default(),
+            }),
+            score: 42.0,
+            validation_score: 21.0,
+            objective_value: 42.0,
+            validation_objective_value: 18.0,
+            realized_pnl: 0.0,
+            gross_realized_pnl: 0.0,
+            commissions_paid: 0.0,
+            max_drawdown: 0.0,
+            closed_trades: 0,
+            generated_signals: 5,
+            blocked_signals: 5,
+            win_rate: 0.0,
+            payoff_ratio: 0.0,
+            profit_factor: 0.0,
+            expectancy: 0.0,
+            average_trade_net_pnl: 0.0,
+            saved_run_name: String::new(),
+            validation_run_name: String::new(),
+            test_run_name: String::new(),
+            dominant_blocker: Some("flatten deadline reached".to_string()),
+            raw_signal_count: 8,
+            validation_raw_signal_count: 3,
+            test_raw_signal_count: 4,
+            recent_signals: vec![OptimizationSignalPreview {
+                generated_at: "2026-03-09 14:00".to_string(),
+                side: "Long".to_string(),
+                rationale: "fvg_retest".to_string(),
+            }],
+            validation_recent_signals: vec![OptimizationSignalPreview {
+                generated_at: "2026-03-10 10:00".to_string(),
+                side: "Short".to_string(),
+                rationale: "fvg_retest".to_string(),
+            }],
+            test_recent_signals: vec![OptimizationSignalPreview {
+                generated_at: "2026-03-11 10:00".to_string(),
+                side: "Long".to_string(),
+                rationale: "fvg_retest".to_string(),
+            }],
+            trade_preview: vec![OptimizationTradePreview {
+                entry_time: "2026-03-09 14:00".to_string(),
+                contract: "MESH26".to_string(),
+                side: "Long".to_string(),
+                realized_pnl: 18.0,
+                exit_reason: "take profit".to_string(),
+            }],
+            validation_trade_preview: vec![OptimizationTradePreview {
+                entry_time: "2026-03-10 10:00".to_string(),
+                contract: "MESH26".to_string(),
+                side: "Short".to_string(),
+                realized_pnl: -6.0,
+                exit_reason: "stop loss".to_string(),
+            }],
+            test_trade_preview: vec![OptimizationTradePreview {
+                entry_time: "2026-03-11 10:00".to_string(),
+                contract: "MESH26".to_string(),
+                side: "Long".to_string(),
+                realized_pnl: 9.0,
+                exit_reason: "take profit".to_string(),
+            }],
+            validation_realized_pnl: 0.0,
+            validation_gross_realized_pnl: 0.0,
+            validation_commissions_paid: 0.0,
+            validation_max_drawdown: 0.0,
+            validation_closed_trades: 0,
+            validation_generated_signals: 2,
+            validation_blocked_signals: 2,
+            validation_win_rate: 0.0,
+            validation_payoff_ratio: 0.0,
+            validation_profit_factor: 0.0,
+            validation_expectancy: 0.0,
+            validation_average_trade_net_pnl: 0.0,
+            validation_dominant_blocker: Some("flatten deadline reached".to_string()),
+            validation_slice_count: 3,
+            validation_supporting_slices: 1,
+            validation_weak_slices: 2,
+            validation_stability_score: 41.0,
+            validation_best_slice_value: 2.0,
+            validation_worst_slice_value: 0.0,
+            min_validation_closed_trades: 5,
+            validation_trade_floor_met: false,
+            test_objective_value: 6.0,
+            test_realized_pnl: 9.0,
+            test_gross_realized_pnl: 9.0,
+            test_commissions_paid: 0.0,
+            test_max_drawdown: 1.0,
+            test_closed_trades: 1,
+            test_generated_signals: 2,
+            test_blocked_signals: 1,
+            test_win_rate: 100.0,
+            test_payoff_ratio: 1.5,
+            test_profit_factor: 1.5,
+            test_expectancy: 9.0,
+            test_average_trade_net_pnl: 9.0,
+            test_dominant_blocker: None,
+        };
+
+        OptimizationSessionSnapshot {
+            status,
+            root: "MES".to_string(),
+            timeframe: "1m".to_string(),
+            request_start: Utc.with_ymd_and_hms(2026, 3, 1, 9, 30, 0).unwrap(),
+            request_end: Utc.with_ymd_and_hms(2026, 3, 31, 15, 59, 0).unwrap(),
+            search_space: StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+                FairValueGapConfig::default(),
+            ))
+            .search_space(),
+            simulation_settings: SimulationSettings::default(),
+            optimization_window: OptimizationWindow {
+                start: Utc.with_ymd_and_hms(2026, 3, 1, 9, 30, 0).unwrap(),
+                end: Utc.with_ymd_and_hms(2026, 3, 7, 15, 59, 0).unwrap(),
+                label: "train".to_string(),
+                start_index: 0,
+                end_index_exclusive: 100,
+            },
+            validation_window: OptimizationWindow {
+                start: Utc.with_ymd_and_hms(2026, 3, 8, 9, 30, 0).unwrap(),
+                end: Utc.with_ymd_and_hms(2026, 3, 9, 15, 59, 0).unwrap(),
+                label: "validate".to_string(),
+                start_index: 100,
+                end_index_exclusive: 140,
+            },
+            test_window: OptimizationWindow {
+                start: Utc.with_ymd_and_hms(2026, 3, 10, 9, 30, 0).unwrap(),
+                end: Utc.with_ymd_and_hms(2026, 3, 31, 15, 59, 0).unwrap(),
+                label: "test".to_string(),
+                start_index: 140,
+                end_index_exclusive: 300,
+            },
+            generation: 4,
+            generation_budget: 1000,
+            generation_progress: 320,
+            total_evaluations: 4320,
+            evaluations_per_second: 18.5,
+            survivor_budget: 31,
+            current_phase: "generation_validation".to_string(),
+            latest_status: "Generation 4 fully evaluated 10/31 survivors.".to_string(),
+            incumbent: Some(candidate.clone()),
+            elite_candidates: vec![candidate],
+            convergence: vec![OptimizationGenerationPoint {
+                generation: 4,
+                best_validation_score: 21.0,
+                median_validation_score: 12.0,
+                best_validation_objective: 18.0,
+                incumbent_validation_score: 21.0,
+            }],
+        }
     }
 }

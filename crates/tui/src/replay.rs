@@ -1,12 +1,16 @@
 use crate::{
+    paper_trading_tab::{PaperTradingAction, PaperTradingState},
     render::draw_tui,
     replay_compare::{ReplayCompareOverlay, ReplayCompareState},
     run_comparison::{RunComparisonAction, RunComparisonState},
     settings_tab::{SettingsTabAction, SettingsTabState},
-    strategy_form::{ChartTimeframe, StrategyFormAction, StrategyFormState},
+    strategy_catalog::{
+        built_in_replay_strategy_kinds, default_replay_strategy_config, next_replay_strategy_kind,
+    },
+    strategy_form::{ChartTimeframe, ReplayStrategyConfig, StrategyFormAction, StrategyFormState},
+    strategy_leaderboard::{StrategyLeaderboardAction, StrategyLeaderboardState},
     strategy_optimization::{
-        OptimizationAction, OptimizationOutcome, OptimizationProgress, OptimizationSearchSpace,
-        OptimizationWindow, StrategyOptimizationState,
+        OptimizationAction, OptimizationWindow, ReplayOptimizer, StrategyOptimizationState,
     },
     trades_tab::{TradesTabAction, TradesTabState},
 };
@@ -21,6 +25,7 @@ use ratatui::{
     style::{Color, Style},
 };
 use std::{
+    collections::{BTreeMap, VecDeque},
     io,
     path::PathBuf,
     time::{Duration, Instant},
@@ -28,8 +33,10 @@ use std::{
 use tradebot_backtest::{BacktestReplay, TradeQualityMetrics};
 use tradebot_domain::SimulationSettings;
 use tradebot_engine::PropRuleGuard;
-use tradebot_storage::OperatorSnapshot;
-use tradebot_strategy_sdk::{FairValueGapConfig, Strategy};
+use tradebot_storage::{
+    OperatorSnapshot, StoredOptimizedStrategyResult, StoredPaperTradingSession,
+};
+use tradebot_strategy_sdk::Strategy;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlaybackSettings {
@@ -57,6 +64,8 @@ pub(crate) enum ActiveTab {
     StrategyOptimization,
     Trades,
     Runs,
+    Leaderboard,
+    PaperTrading,
     Settings,
     SignalFeed,
 }
@@ -69,8 +78,10 @@ impl ActiveTab {
             Self::StrategyOptimization => 2,
             Self::Trades => 3,
             Self::Runs => 4,
-            Self::Settings => 5,
-            Self::SignalFeed => 6,
+            Self::Leaderboard => 5,
+            Self::PaperTrading => 6,
+            Self::Settings => 7,
+            Self::SignalFeed => 8,
         }
     }
 
@@ -80,7 +91,9 @@ impl ActiveTab {
             Self::Strategy => Self::StrategyOptimization,
             Self::StrategyOptimization => Self::Trades,
             Self::Trades => Self::Runs,
-            Self::Runs => Self::Settings,
+            Self::Runs => Self::Leaderboard,
+            Self::Leaderboard => Self::PaperTrading,
+            Self::PaperTrading => Self::Settings,
             Self::Settings => Self::SignalFeed,
             Self::SignalFeed => Self::Replay,
         }
@@ -93,24 +106,38 @@ impl ActiveTab {
             Self::StrategyOptimization => Self::Strategy,
             Self::Trades => Self::StrategyOptimization,
             Self::Runs => Self::Trades,
-            Self::Settings => Self::Runs,
+            Self::Leaderboard => Self::Runs,
+            Self::PaperTrading => Self::Leaderboard,
+            Self::Settings => Self::PaperTrading,
             Self::SignalFeed => Self::Settings,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PlaybackSpeed {
+    Timed(Duration),
+    Unlimited,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct PlaybackState {
     pub(crate) paused: bool,
-    pub(crate) candle_interval: Duration,
+    pub(crate) speed: PlaybackSpeed,
+    recent_step_times: VecDeque<Instant>,
 }
 
 const MIN_CANDLE_INTERVAL_US: u64 = 100;
 const MAX_CANDLE_INTERVAL_US: u64 = 10_000_000;
+const SPEED_SAMPLE_WINDOW: usize = 100;
 
 impl PlaybackState {
     fn new(settings: &PlaybackSettings) -> Self {
-        Self { paused: false, candle_interval: settings.candle_interval }
+        Self {
+            paused: false,
+            speed: PlaybackSpeed::Timed(settings.candle_interval),
+            recent_step_times: VecDeque::with_capacity(SPEED_SAMPLE_WINDOW),
+        }
     }
 
     pub(crate) fn status_label(&self, finished: bool) -> &'static str {
@@ -137,55 +164,145 @@ impl PlaybackState {
         if self.paused || finished || active_tab != ActiveTab::Replay {
             Duration::from_millis(250)
         } else {
-            self.candle_interval.saturating_sub(last_tick.elapsed())
+            match self.speed {
+                PlaybackSpeed::Timed(candle_interval) => {
+                    candle_interval.saturating_sub(last_tick.elapsed())
+                }
+                PlaybackSpeed::Unlimited => Duration::ZERO,
+            }
         }
     }
 
     pub(crate) fn increase_speed(&mut self) {
-        self.candle_interval =
-            Duration::from_micros((self.interval_micros() / 2).max(MIN_CANDLE_INTERVAL_US));
+        self.speed = match self.speed {
+            PlaybackSpeed::Timed(candle_interval) => {
+                let interval_micros = candle_interval.as_micros().max(1) as u64;
+                if interval_micros <= MIN_CANDLE_INTERVAL_US {
+                    PlaybackSpeed::Unlimited
+                } else {
+                    PlaybackSpeed::Timed(Duration::from_micros(
+                        (interval_micros / 2).max(MIN_CANDLE_INTERVAL_US),
+                    ))
+                }
+            }
+            PlaybackSpeed::Unlimited => PlaybackSpeed::Unlimited,
+        };
     }
 
     pub(crate) fn decrease_speed(&mut self) {
-        self.candle_interval = Duration::from_micros(
-            self.interval_micros().saturating_mul(2).min(MAX_CANDLE_INTERVAL_US),
-        );
+        self.speed = match self.speed {
+            PlaybackSpeed::Unlimited => {
+                PlaybackSpeed::Timed(Duration::from_micros(MIN_CANDLE_INTERVAL_US))
+            }
+            PlaybackSpeed::Timed(candle_interval) => PlaybackSpeed::Timed(Duration::from_micros(
+                (candle_interval.as_micros().max(1) as u64)
+                    .saturating_mul(2)
+                    .min(MAX_CANDLE_INTERVAL_US),
+            )),
+        };
     }
 
-    fn interval_micros(&self) -> u64 {
-        self.candle_interval.as_micros().max(1) as u64
+    pub(crate) fn target_speed_label(&self) -> String {
+        match self.speed {
+            PlaybackSpeed::Timed(candle_interval) => {
+                format!("{} bars/s", format_bars_per_second(candle_interval))
+            }
+            PlaybackSpeed::Unlimited => "INF".to_string(),
+        }
     }
+
+    pub(crate) fn actual_speed_label(&self) -> String {
+        self.actual_bars_per_second()
+            .map(|bars_per_second| format!("{} bars/s avg(100)", format_rate(bars_per_second)))
+            .unwrap_or_else(|| "warming up".to_string())
+    }
+
+    fn actual_bars_per_second(&self) -> Option<f64> {
+        let first = self.recent_step_times.front()?;
+        let last = self.recent_step_times.back()?;
+        if self.recent_step_times.len() < 2 {
+            return None;
+        }
+
+        let elapsed = last.duration_since(*first).as_secs_f64();
+        if elapsed <= f64::EPSILON {
+            return None;
+        }
+
+        Some((self.recent_step_times.len().saturating_sub(1)) as f64 / elapsed)
+    }
+
+    fn reset_speed_samples(&mut self) {
+        self.recent_step_times.clear();
+    }
+
+    fn record_step(&mut self, recorded_at: Instant) {
+        self.recent_step_times.push_back(recorded_at);
+        if self.recent_step_times.len() > SPEED_SAMPLE_WINDOW {
+            self.recent_step_times.pop_front();
+        }
+    }
+
+    fn is_unlimited(&self) -> bool {
+        matches!(self.speed, PlaybackSpeed::Unlimited)
+    }
+}
+
+fn format_bars_per_second(duration: Duration) -> String {
+    format_rate(1.0 / duration.as_secs_f64())
+}
+
+fn format_rate(rate: f64) -> String {
+    let formatted = format!("{rate:.2}");
+    formatted.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn initial_strategy_drafts(
+    current: ReplayStrategyConfig,
+) -> BTreeMap<String, ReplayStrategyConfig> {
+    let mut drafts = BTreeMap::new();
+
+    for kind in built_in_replay_strategy_kinds() {
+        if let Some(default_config) = default_replay_strategy_config(kind) {
+            drafts.insert((*kind).to_string(), default_config);
+        }
+    }
+    drafts.insert(current.strategy_name().to_string(), current);
+
+    drafts
 }
 
 pub fn run_replay_dashboard<S, G, F, O, C>(
     replay: BacktestReplay<S, G>,
     snapshot: &OperatorSnapshot,
     settings: PlaybackSettings,
-    initial_strategy_config: FairValueGapConfig,
+    initial_strategy_config: ReplayStrategyConfig,
     initial_simulation_settings: SimulationSettings,
     initial_chart_timeframe: ChartTimeframe,
     rebuild_replay: F,
-    optimize_strategy: O,
+    optimizer: O,
     compare_strategies: C,
     load_run_trade_quality: impl Fn(&str) -> Result<TradeQualityMetrics>,
     export_run_csv: impl Fn(&str) -> Result<PathBuf>,
+    load_strategy_leaderboard: impl Fn() -> Result<Vec<StoredOptimizedStrategyResult>>,
+    load_paper_trading_sessions: impl Fn() -> Result<Vec<StoredPaperTradingSession>>,
+    create_paper_trading_session: impl Fn(
+        &StoredOptimizedStrategyResult,
+    ) -> Result<StoredPaperTradingSession>,
+    stop_paper_trading_session: impl Fn(i64) -> Result<StoredPaperTradingSession>,
 ) -> Result<()>
 where
     S: Strategy,
     G: PropRuleGuard,
     F: Fn(
-        &FairValueGapConfig,
+        &ReplayStrategyConfig,
         &SimulationSettings,
         Option<&OptimizationWindow>,
     ) -> BacktestReplay<S, G>,
-    O: Fn(
-        &OptimizationSearchSpace,
-        &SimulationSettings,
-        &mut dyn FnMut(OptimizationProgress),
-    ) -> Result<OptimizationOutcome>,
+    O: ReplayOptimizer,
     C: Fn(
-        &FairValueGapConfig,
-        &FairValueGapConfig,
+        &ReplayStrategyConfig,
+        &ReplayStrategyConfig,
         Option<&OptimizationWindow>,
     ) -> ReplayCompareOverlay,
 {
@@ -195,21 +312,32 @@ where
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
+    let mut optimization_form = StrategyOptimizationState::new(initial_strategy_config);
+    if let Some(saved_session) = optimizer.snapshot() {
+        optimization_form.load_optimizer_session(saved_session);
+    }
+
     let result = run_loop(
         &mut terminal,
         replay,
         snapshot,
         settings,
         StrategyFormState::new(initial_strategy_config, initial_chart_timeframe),
-        StrategyOptimizationState::new(initial_strategy_config),
+        optimization_form,
         TradesTabState::new(),
         RunComparisonState::new(snapshot.recent_runs.clone()),
+        StrategyLeaderboardState::new(snapshot.strategy_leaderboard.clone()),
+        PaperTradingState::new(snapshot.paper_trading_sessions.clone()),
         SettingsTabState::new(initial_simulation_settings),
         rebuild_replay,
-        optimize_strategy,
+        optimizer,
         compare_strategies,
         load_run_trade_quality,
         export_run_csv,
+        load_strategy_leaderboard,
+        load_paper_trading_sessions,
+        create_paper_trading_session,
+        stop_paper_trading_session,
     );
 
     disable_raw_mode()?;
@@ -227,35 +355,40 @@ fn run_loop<B, S, G, F, O, C>(
     mut optimization_form: StrategyOptimizationState,
     mut trades_tab: TradesTabState,
     mut run_comparison: RunComparisonState,
+    mut strategy_leaderboard: StrategyLeaderboardState,
+    mut paper_trading: PaperTradingState,
     mut settings_tab: SettingsTabState,
     rebuild_replay: F,
-    optimize_strategy: O,
+    mut optimizer: O,
     compare_strategies: C,
     load_run_trade_quality: impl Fn(&str) -> Result<TradeQualityMetrics>,
     export_run_csv: impl Fn(&str) -> Result<PathBuf>,
+    load_strategy_leaderboard: impl Fn() -> Result<Vec<StoredOptimizedStrategyResult>>,
+    load_paper_trading_sessions: impl Fn() -> Result<Vec<StoredPaperTradingSession>>,
+    create_paper_trading_session: impl Fn(
+        &StoredOptimizedStrategyResult,
+    ) -> Result<StoredPaperTradingSession>,
+    stop_paper_trading_session: impl Fn(i64) -> Result<StoredPaperTradingSession>,
 ) -> Result<()>
 where
     B: Backend,
     S: Strategy,
     G: PropRuleGuard,
     F: Fn(
-        &FairValueGapConfig,
+        &ReplayStrategyConfig,
         &SimulationSettings,
         Option<&OptimizationWindow>,
     ) -> BacktestReplay<S, G>,
-    O: Fn(
-        &OptimizationSearchSpace,
-        &SimulationSettings,
-        &mut dyn FnMut(OptimizationProgress),
-    ) -> Result<OptimizationOutcome>,
+    O: ReplayOptimizer,
     C: Fn(
-        &FairValueGapConfig,
-        &FairValueGapConfig,
+        &ReplayStrategyConfig,
+        &ReplayStrategyConfig,
         Option<&OptimizationWindow>,
     ) -> ReplayCompareOverlay,
 {
     let mut playback = PlaybackState::new(&settings);
     let mut active_tab = ActiveTab::Replay;
+    let mut strategy_drafts = initial_strategy_drafts(strategy_form.strategy_config());
     let mut compare_state = ReplayCompareState::default();
     let mut feed_offset = 0usize;
     let mut last_tick = Instant::now();
@@ -275,6 +408,8 @@ where
                 &optimization_form,
                 &trades_tab,
                 &run_comparison,
+                &strategy_leaderboard,
+                &paper_trading,
                 &settings_tab,
                 &compare_state,
                 active_tab,
@@ -292,9 +427,20 @@ where
                 if active_tab == ActiveTab::Settings {
                     match settings_tab.handle_key(key.code) {
                         SettingsTabAction::RebuildReplay(simulation_settings) => {
+                            if optimization_form.is_running() {
+                                match optimizer.pause() {
+                                    Ok(snapshot) => optimization_form.load_optimizer_session(snapshot),
+                                    Err(error) => optimization_form.set_error(format!(
+                                        "Failed to pause optimizer before applying settings: {error}"
+                                    )),
+                                }
+                            }
                             optimization_form.clear_applied_candidate();
-                            replay =
-                                rebuild_replay(&strategy_form.config(), &simulation_settings, None);
+                            replay = rebuild_replay(
+                                &strategy_form.strategy_config(),
+                                &simulation_settings,
+                                None,
+                            );
                             restart_replay(
                                 &mut replay,
                                 &mut playback,
@@ -310,16 +456,58 @@ where
                 }
 
                 if active_tab == ActiveTab::Strategy {
+                    if key.code == KeyCode::Char('s') {
+                        if optimization_form.is_running() {
+                            match optimizer.pause() {
+                                Ok(snapshot) => optimization_form.load_optimizer_session(snapshot),
+                                Err(error) => optimization_form.set_error(format!(
+                                    "Failed to pause optimizer before switching strategy: {error}"
+                                )),
+                            }
+                        }
+                        let current = strategy_form.strategy_config();
+                        strategy_drafts.insert(current.strategy_name().to_string(), current);
+                        let next = next_replay_strategy_kind(current.strategy_name())
+                            .and_then(|kind| {
+                                strategy_drafts
+                                    .get(kind)
+                                    .copied()
+                                    .or_else(|| default_replay_strategy_config(kind))
+                            })
+                            .unwrap_or(current);
+                        strategy_form.replace_config(next);
+                        optimization_form.replace_strategy(next);
+                        strategy_drafts.insert(next.strategy_name().to_string(), next);
+                        compare_state.clear();
+                        replay = rebuild_replay(
+                            &strategy_form.strategy_config(),
+                            &settings_tab.settings(),
+                            None,
+                        );
+                        restart_replay(
+                            &mut replay,
+                            &mut playback,
+                            &mut feed_offset,
+                            &mut last_tick,
+                        )?;
+                        continue;
+                    }
                     match strategy_form.handle_key(key.code) {
                         StrategyFormAction::RebuildReplay => {
+                            if optimization_form.is_running() {
+                                match optimizer.pause() {
+                                    Ok(snapshot) => optimization_form.load_optimizer_session(snapshot),
+                                    Err(error) => optimization_form.set_error(format!(
+                                        "Failed to pause optimizer before updating strategy values: {error}"
+                                    )),
+                                }
+                            }
                             optimization_form.clear_applied_candidate();
-                            optimization_form.synchronize_timeframes(strategy_form.config());
+                            let current = strategy_form.strategy_config();
+                            strategy_drafts.insert(current.strategy_name().to_string(), current);
+                            optimization_form.synchronize_strategy(current);
                             compare_state.clear();
-                            replay = rebuild_replay(
-                                &strategy_form.config(),
-                                &settings_tab.settings(),
-                                None,
-                            );
+                            replay = rebuild_replay(&current, &settings_tab.settings(), None);
                             restart_replay(
                                 &mut replay,
                                 &mut playback,
@@ -334,79 +522,38 @@ where
                 }
 
                 if active_tab == ActiveTab::StrategyOptimization {
-                    let modal_open = optimization_form.has_modal();
                     match optimization_form.handle_key(key.code) {
-                        OptimizationAction::RunOptimization(search_space) => {
-                            optimization_form.begin_optimization(search_space);
-                            terminal.draw(|frame| {
-                                draw_tui(
-                                    frame,
-                                    &replay,
-                                    snapshot,
-                                    &settings,
-                                    &playback,
-                                    &strategy_form,
-                                    &optimization_form,
-                                    &trades_tab,
-                                    &run_comparison,
-                                    &settings_tab,
-                                    &compare_state,
-                                    active_tab,
-                                    &mut feed_offset,
-                                )
-                            })?;
-                            let mut update_progress = |progress: OptimizationProgress| {
-                                optimization_form.update_progress(progress);
-                                let _ = terminal.draw(|frame| {
-                                    draw_tui(
-                                        frame,
-                                        &replay,
-                                        snapshot,
-                                        &settings,
-                                        &playback,
-                                        &strategy_form,
-                                        &optimization_form,
-                                        &trades_tab,
-                                        &run_comparison,
-                                        &settings_tab,
-                                        &compare_state,
-                                        active_tab,
-                                        &mut feed_offset,
-                                    )
-                                });
-                            };
-                            match optimize_strategy(
-                                &search_space,
-                                &settings_tab.settings(),
-                                &mut update_progress,
-                            ) {
-                                Ok(outcome) => {
-                                    let saved_runs = outcome.saved_runs.clone();
-                                    optimization_form.set_results(outcome);
-                                    run_comparison.prepend_runs(saved_runs);
-                                    run_comparison
-                                        .refresh_selected_trade_quality(&load_run_trade_quality);
-                                }
-                                Err(error) => {
-                                    optimization_form
-                                        .set_error(format!("Optimization failed: {error}"));
-                                }
+                        OptimizationAction::StartOrResume(search_space) => {
+                            match optimizer.start_or_resume(search_space, settings_tab.settings()) {
+                                Ok(snapshot) => optimization_form.load_optimizer_session(snapshot),
+                                Err(error) => optimization_form
+                                    .set_error(format!("Optimization failed to start: {error}")),
+                            }
+                            continue;
+                        }
+                        OptimizationAction::PauseOptimization => {
+                            match optimizer.pause() {
+                                Ok(snapshot) => optimization_form.load_optimizer_session(snapshot),
+                                Err(error) => optimization_form
+                                    .set_error(format!("Optimization failed to pause: {error}")),
                             }
                             continue;
                         }
                         OptimizationAction::ApplyOptimizedConfig(config) => {
-                            let previous_config = strategy_form.config();
-                            optimization_form.apply_selected_config(config);
+                            let previous_config = strategy_form.strategy_config();
+                            optimization_form.apply_incumbent_config(config);
                             let replay_window = optimization_form.active_replay_window().cloned();
                             strategy_form.replace_config(config);
+                            let current = strategy_form.strategy_config();
+                            strategy_drafts.insert(current.strategy_name().to_string(), current);
                             compare_state.configure(
                                 "Previous",
                                 "Optimized",
                                 previous_config,
-                                config,
+                                current,
                             );
                             replay = rebuild_replay(
-                                &config,
+                                &current,
                                 &settings_tab.settings(),
                                 replay_window.as_ref(),
                             );
@@ -420,7 +567,6 @@ where
                             continue;
                         }
                         OptimizationAction::Redraw => continue,
-                        OptimizationAction::None if modal_open => continue,
                         OptimizationAction::None => {}
                     }
                 }
@@ -455,6 +601,64 @@ where
                     }
                 }
 
+                if active_tab == ActiveTab::Leaderboard {
+                    match strategy_leaderboard.handle_key(key.code) {
+                        StrategyLeaderboardAction::Redraw => continue,
+                        StrategyLeaderboardAction::CreatePaperSession => {
+                            let Some(entry) = strategy_leaderboard.selected_entry() else {
+                                strategy_leaderboard
+                                    .set_status("No optimized strategy is selected.");
+                                continue;
+                            };
+                            match create_paper_trading_session(entry) {
+                                Ok(session) => {
+                                    paper_trading.refresh(&load_paper_trading_sessions);
+                                    paper_trading.set_status(format!(
+                                        "Created paper session {} for {}.",
+                                        session.id, session.strategy_name
+                                    ));
+                                    active_tab = ActiveTab::PaperTrading;
+                                }
+                                Err(error) => {
+                                    strategy_leaderboard.set_status(format!(
+                                        "Could not create paper session: {error}"
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+                        StrategyLeaderboardAction::None => {}
+                    }
+                }
+
+                if active_tab == ActiveTab::PaperTrading {
+                    match paper_trading.handle_key(key.code) {
+                        PaperTradingAction::Redraw => continue,
+                        PaperTradingAction::RefreshRequested => {
+                            paper_trading.refresh(&load_paper_trading_sessions);
+                            continue;
+                        }
+                        PaperTradingAction::StopSelected(session_id) => {
+                            match stop_paper_trading_session(session_id) {
+                                Ok(session) => {
+                                    paper_trading.refresh(&load_paper_trading_sessions);
+                                    paper_trading.set_status(format!(
+                                        "Stopped paper session {} for {}.",
+                                        session.id, session.strategy_name
+                                    ));
+                                }
+                                Err(error) => {
+                                    paper_trading.set_status(format!(
+                                        "Could not stop paper session {session_id}: {error}"
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+                        PaperTradingAction::None => {}
+                    }
+                }
+
                 if active_tab == ActiveTab::Trades {
                     match trades_tab.handle_key(key.code, replay.trades().len()) {
                         TradesTabAction::Redraw => continue,
@@ -467,29 +671,64 @@ where
                     KeyCode::Tab | KeyCode::Char('l') => {
                         let previous_tab = active_tab;
                         active_tab = active_tab.next();
+                        if previous_tab != active_tab
+                            && (previous_tab == ActiveTab::Replay
+                                || active_tab == ActiveTab::Replay)
+                        {
+                            playback.reset_speed_samples();
+                        }
                         if previous_tab != ActiveTab::Replay && active_tab == ActiveTab::Replay {
                             last_tick = Instant::now();
+                        }
+                        if previous_tab != ActiveTab::Leaderboard
+                            && active_tab == ActiveTab::Leaderboard
+                        {
+                            strategy_leaderboard.refresh(&load_strategy_leaderboard);
+                        }
+                        if previous_tab != ActiveTab::PaperTrading
+                            && active_tab == ActiveTab::PaperTrading
+                        {
+                            paper_trading.refresh(&load_paper_trading_sessions);
                         }
                     }
                     KeyCode::BackTab | KeyCode::Char('h') => {
                         let previous_tab = active_tab;
                         active_tab = active_tab.previous();
+                        if previous_tab != active_tab
+                            && (previous_tab == ActiveTab::Replay
+                                || active_tab == ActiveTab::Replay)
+                        {
+                            playback.reset_speed_samples();
+                        }
                         if previous_tab != ActiveTab::Replay && active_tab == ActiveTab::Replay {
                             last_tick = Instant::now();
+                        }
+                        if previous_tab != ActiveTab::Leaderboard
+                            && active_tab == ActiveTab::Leaderboard
+                        {
+                            strategy_leaderboard.refresh(&load_strategy_leaderboard);
+                        }
+                        if previous_tab != ActiveTab::PaperTrading
+                            && active_tab == ActiveTab::PaperTrading
+                        {
+                            paper_trading.refresh(&load_paper_trading_sessions);
                         }
                     }
                     KeyCode::Right | KeyCode::Up if active_tab == ActiveTab::Replay => {
                         playback.increase_speed();
+                        playback.reset_speed_samples();
                         last_tick = Instant::now();
                     }
                     KeyCode::Left | KeyCode::Down if active_tab == ActiveTab::Replay => {
                         playback.decrease_speed();
+                        playback.reset_speed_samples();
                         last_tick = Instant::now();
                     }
                     KeyCode::Char(' ')
                         if active_tab == ActiveTab::Replay && !replay.is_finished() =>
                     {
                         playback.paused = !playback.paused;
+                        playback.reset_speed_samples();
                         last_tick = Instant::now();
                     }
                     KeyCode::Char('c') if active_tab == ActiveTab::Replay => {
@@ -506,7 +745,7 @@ where
                     }
                     KeyCode::Char('w') if active_tab == ActiveTab::Replay => {
                         if optimization_form.toggle_applied_replay_focus() {
-                            let candidate_config = strategy_form.config();
+                            let candidate_config = strategy_form.strategy_config();
                             let replay_window = optimization_form.active_replay_window().cloned();
                             replay = rebuild_replay(
                                 &candidate_config,
@@ -548,13 +787,48 @@ where
                     _ => {}
                 }
             }
-        } else if active_tab == ActiveTab::Replay && !playback.paused && !replay.is_finished() {
-            if replay.step()? {
-                last_tick = Instant::now();
+        } else {
+            if optimization_form.is_running() {
+                match optimizer.step() {
+                    Ok(Some(snapshot)) => {
+                        optimization_form.load_optimizer_session(snapshot);
+                        if active_tab == ActiveTab::Leaderboard {
+                            strategy_leaderboard.refresh(&load_strategy_leaderboard);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        optimization_form.set_error(format!("Optimization session failed: {error}"))
+                    }
+                }
             }
 
-            if replay.is_finished() {
-                playback.paused = true;
+            if active_tab == ActiveTab::Replay && !playback.paused && !replay.is_finished() {
+                if playback.is_unlimited() {
+                    let batch_started_at = Instant::now();
+                    while !replay.is_finished() {
+                        if event::poll(Duration::ZERO)? {
+                            break;
+                        }
+                        if !replay.step()? {
+                            break;
+                        }
+                        let stepped_at = Instant::now();
+                        playback.record_step(stepped_at);
+                        last_tick = stepped_at;
+                        if batch_started_at.elapsed() >= Duration::from_millis(10) {
+                            break;
+                        }
+                    }
+                } else if replay.step()? {
+                    let stepped_at = Instant::now();
+                    playback.record_step(stepped_at);
+                    last_tick = stepped_at;
+                }
+
+                if replay.is_finished() {
+                    playback.paused = true;
+                }
             }
         }
     }
@@ -574,11 +848,15 @@ where
     // Show the first candle immediately so the operator lands on a meaningful screen.
     if replay.total_bars() == 0 {
         playback.paused = true;
+        playback.reset_speed_samples();
         return Ok(());
     }
 
+    playback.reset_speed_samples();
     replay.step()?;
-    *last_tick = Instant::now();
+    let stepped_at = Instant::now();
+    playback.record_step(stepped_at);
+    *last_tick = stepped_at;
     if replay.is_finished() {
         playback.paused = true;
     }
@@ -604,7 +882,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_CANDLE_INTERVAL_US, MIN_CANDLE_INTERVAL_US, PlaybackSettings, PlaybackState};
+    use super::{
+        MAX_CANDLE_INTERVAL_US, MIN_CANDLE_INTERVAL_US, PlaybackSettings, PlaybackSpeed,
+        PlaybackState,
+    };
     use std::time::Duration;
 
     #[test]
@@ -613,10 +894,10 @@ mod tests {
         let mut playback = PlaybackState::new(&settings);
 
         playback.increase_speed();
-        assert_eq!(playback.candle_interval, Duration::from_millis(500));
+        assert_eq!(playback.speed, PlaybackSpeed::Timed(Duration::from_millis(500)));
 
         playback.decrease_speed();
-        assert_eq!(playback.candle_interval, Duration::from_millis(1000));
+        assert_eq!(playback.speed, PlaybackSpeed::Timed(Duration::from_millis(1000)));
     }
 
     #[test]
@@ -629,7 +910,7 @@ mod tests {
         };
         let mut fast_playback = PlaybackState::new(&fast_settings);
         fast_playback.increase_speed();
-        assert_eq!(fast_playback.candle_interval, Duration::from_micros(MIN_CANDLE_INTERVAL_US));
+        assert_eq!(fast_playback.speed, PlaybackSpeed::Unlimited);
 
         let slow_settings = PlaybackSettings {
             candle_interval: Duration::from_micros(MAX_CANDLE_INTERVAL_US),
@@ -639,6 +920,28 @@ mod tests {
         };
         let mut slow_playback = PlaybackState::new(&slow_settings);
         slow_playback.decrease_speed();
-        assert_eq!(slow_playback.candle_interval, Duration::from_micros(MAX_CANDLE_INTERVAL_US));
+        assert_eq!(
+            slow_playback.speed,
+            PlaybackSpeed::Timed(Duration::from_micros(MAX_CANDLE_INTERVAL_US))
+        );
+    }
+
+    #[test]
+    fn decreasing_speed_from_unlimited_returns_to_max_finite_speed() {
+        let settings = PlaybackSettings {
+            candle_interval: Duration::from_micros(MIN_CANDLE_INTERVAL_US),
+            chart_window: 60,
+            candle_list_len: 10,
+            event_list_len: 10,
+        };
+        let mut playback = PlaybackState::new(&settings);
+        playback.increase_speed();
+        assert_eq!(playback.speed, PlaybackSpeed::Unlimited);
+
+        playback.decrease_speed();
+        assert_eq!(
+            playback.speed,
+            PlaybackSpeed::Timed(Duration::from_micros(MIN_CANDLE_INTERVAL_US))
+        );
     }
 }

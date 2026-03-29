@@ -103,6 +103,7 @@ impl RunComparisonState {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn prepend_runs(&mut self, incoming_runs: Vec<StoredRunSummary>) {
         for run in incoming_runs.into_iter().rev() {
             if self

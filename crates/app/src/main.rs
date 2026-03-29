@@ -2,6 +2,7 @@ mod cli;
 mod commands;
 mod config;
 mod env_runtime;
+mod optimizer_strategy;
 
 use anyhow::Result;
 use clap::Parser;

@@ -9,12 +9,28 @@ dataset = "GLBX.MDP3"
 mes_continuous_symbol = "MES.c.0"
 mnq_continuous_symbol = "MNQ.c.0"
 
+[paper_trading]
+default_provider = "unspecified"
+
 [strategy]
 roll_days_before_expiry = 8
-short_window = 2
-long_window = 3
+kind = "fair_value_gap"
+version = 1
+
+[strategy.params]
+entry_model = "standard_retest"
+min_gap_points = 2.0
+min_displacement_points = 4.0
+max_gap_age_bars = 12
+entry_level_ratio = 0.5
+setup_timeframe_minutes = 5
+confirmation_timeframe_minutes = 1
 entry_window_start_et = "09:30:00"
 entry_window_end_et = "11:00:00"
+
+[strategy.params.trade_management]
+stop_loss_points = 8.0
+reward_multiple = 1.5
 
 [risk]
 max_contracts = 1

@@ -1,12 +1,17 @@
 use crate::{
     bar_aggregation::{ActiveTradeLevels, ChartBar, aggregate_chart_bars},
     candlestick_chart::CandlestickChart,
+    paper_trading_tab::PaperTradingState,
     replay::{ActiveTab, PlaybackSettings, PlaybackState},
     replay_compare::ReplayCompareState,
     run_comparison::RunComparisonState,
     settings_tab::{SettingsField, SettingsTabState},
     signal_feed::{draw_signal_feed, max_visible_cards},
-    strategy_form::StrategyFormState,
+    strategy_catalog::{
+        strategy_config_detail_lines, strategy_config_overview_lines, strategy_trade_management,
+    },
+    strategy_form::{ReplayStrategyConfig, StrategyFormState},
+    strategy_leaderboard::StrategyLeaderboardState,
     strategy_optimization::{OptimizationCandidate, StrategyOptimizationState},
     trades_tab::TradesTabState,
 };
@@ -15,12 +20,14 @@ use ratatui::{
     prelude::Stylize,
     style::{Color, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, Gauge, Paragraph, Tabs, Wrap},
+    widgets::{Block, Borders, Gauge, Paragraph, Sparkline, Tabs, Wrap},
 };
 use tradebot_backtest::{BacktestReplay, ExecutedTrade, ReplayEvent, TradeQualityMetrics};
 use tradebot_domain::{Bar, PositionSide, SignalSide};
 use tradebot_engine::PropRuleGuard;
-use tradebot_storage::{OperatorSnapshot, StoredRunSummary};
+use tradebot_storage::{
+    OperatorSnapshot, StoredOptimizedStrategyResult, StoredPaperTradingSession, StoredRunSummary,
+};
 use tradebot_strategy_sdk::{Strategy, StrategyOverlaySnapshot};
 
 pub(crate) fn draw_tui<S, G>(
@@ -33,6 +40,8 @@ pub(crate) fn draw_tui<S, G>(
     optimization_form: &StrategyOptimizationState,
     trades_tab: &TradesTabState,
     run_comparison: &RunComparisonState,
+    strategy_leaderboard: &StrategyLeaderboardState,
+    paper_trading: &PaperTradingState,
     settings_tab: &SettingsTabState,
     compare_state: &ReplayCompareState,
     active_tab: ActiveTab,
@@ -60,6 +69,8 @@ pub(crate) fn draw_tui<S, G>(
             optimization_form,
             trades_tab,
             run_comparison,
+            strategy_leaderboard,
+            paper_trading,
             settings_tab,
             compare_state,
             active_tab,
@@ -83,6 +94,10 @@ pub(crate) fn draw_tui<S, G>(
         }
         ActiveTab::Trades => draw_trades_body(frame, layout[1], replay, trades_tab),
         ActiveTab::Runs => draw_runs_body(frame, layout[1], run_comparison),
+        ActiveTab::Leaderboard => {
+            draw_strategy_leaderboard_body(frame, layout[1], strategy_leaderboard)
+        }
+        ActiveTab::PaperTrading => draw_paper_trading_body(frame, layout[1], paper_trading),
         ActiveTab::Settings => draw_settings_tab_body(frame, layout[1], settings_tab),
         ActiveTab::SignalFeed => draw_signal_feed_body(frame, layout[1], snapshot, feed_offset),
     }
@@ -95,6 +110,8 @@ fn tab_bar(active_tab: ActiveTab) -> Tabs<'static> {
         "Strategy Optimization",
         "Trades",
         "Runs",
+        "Leaderboard",
+        "Paper Trading",
         "Settings",
         "Signal Feed",
     ])
@@ -113,6 +130,8 @@ fn status_panel<S, G>(
     optimization_form: &StrategyOptimizationState,
     trades_tab: &TradesTabState,
     run_comparison: &RunComparisonState,
+    strategy_leaderboard: &StrategyLeaderboardState,
+    paper_trading: &PaperTradingState,
     settings_tab: &SettingsTabState,
     compare_state: &ReplayCompareState,
     active_tab: ActiveTab,
@@ -124,7 +143,8 @@ where
     let body = match active_tab {
         ActiveTab::Replay => {
             let progress = format!("{}/{}", replay.processed_bars(), replay.total_bars());
-            let speed = format_bars_per_second(playback.candle_interval);
+            let target_speed = playback.target_speed_label();
+            let actual_speed = playback.actual_speed_label();
             let chart_timeframe = strategy_form.chart_timeframe().label();
             let compare_summary = replay_compare_summary(compare_state);
             let window_summary = optimization_form
@@ -132,7 +152,7 @@ where
                 .map(|_| format!("Window {}", optimization_form.applied_replay_focus().label()))
                 .unwrap_or_else(|| "Window full".to_string());
 
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled(
                     playback.status_label(replay.is_finished()),
                     playback.status_style(replay.is_finished()),
@@ -142,7 +162,9 @@ where
                 Span::raw("  "),
                 Span::raw(format!("Chart {chart_timeframe}")),
                 Span::raw("  "),
-                Span::raw(format!("Speed {speed} bars/s")),
+                Span::raw(format!("Target {target_speed}")),
+                Span::raw("  "),
+                Span::raw(format!("Actual {actual_speed}")),
                 Span::raw("  "),
                 Span::raw(window_summary),
                 Span::raw("  "),
@@ -152,26 +174,32 @@ where
                 Span::raw(" slower  "),
                 Span::styled("→/↑", Style::default().fg(Color::Cyan)),
                 Span::raw(" faster  "),
+            ];
+            spans.extend([
                 Span::styled("w", Style::default().fg(Color::Cyan)),
                 Span::raw(if optimization_form.applied_candidate().is_some() {
-                    " train/validate  "
+                    " test/validate/train  "
                 } else {
                     " window unavailable  "
                 }),
                 Span::styled("c", Style::default().fg(Color::Cyan)),
                 Span::raw(" compare  "),
+            ]);
+            spans.extend([
                 Span::styled("Tab", Style::default().fg(Color::Cyan)),
                 Span::raw(" switch view  "),
                 Span::styled("q", Style::default().fg(Color::Cyan)),
                 Span::raw(" quit  "),
                 Span::raw(compare_summary),
-            ])
+            ]);
+
+            Line::from(spans)
         }
         ActiveTab::Strategy => {
             let mode = if strategy_form.is_editing() { "editing" } else { "navigation" };
             let status = strategy_form
                 .status_message()
-                .unwrap_or("Adjust FVG params here. Applying a value resets replay from bar 1.")
+                .unwrap_or(strategy_form.default_help_message())
                 .to_string();
 
             Line::from(vec![
@@ -185,14 +213,14 @@ where
                 Span::raw(" delete  "),
                 Span::styled("Esc", Style::default().fg(Color::Cyan)),
                 Span::raw(" cancel  "),
+                Span::styled("s", Style::default().fg(Color::Cyan)),
+                Span::raw(" switch strategy  "),
                 Span::raw(status),
             ])
         }
         ActiveTab::StrategyOptimization => {
             let mode = if optimization_form.is_running() {
                 "running"
-            } else if optimization_form.has_modal() {
-                "modal"
             } else if optimization_form.is_editing() {
                 "editing"
             } else {
@@ -211,13 +239,7 @@ where
                 Span::raw(format!("Objective {}", optimization_form.objective().label())),
                 Span::raw("  "),
                 Span::styled("↑/↓", Style::default().fg(Color::Cyan)),
-                Span::raw(if optimization_form.has_modal() {
-                    " move candidate  "
-                } else if optimization_form.is_running() {
-                    " waiting  "
-                } else {
-                    " move field  "
-                }),
+                Span::raw(" move field  "),
                 Span::styled("←/→", Style::default().fg(Color::Cyan)),
                 Span::raw(if optimization_form.is_running() {
                     " progress locked  "
@@ -225,16 +247,20 @@ where
                     " change mode/objective  "
                 }),
                 Span::styled("Enter", Style::default().fg(Color::Cyan)),
-                Span::raw(if optimization_form.has_modal() {
-                    " replay selected  "
-                } else if optimization_form.is_running() {
-                    " running  "
+                Span::raw(" edit/activate  "),
+                Span::styled("s", Style::default().fg(Color::Cyan)),
+                Span::raw(if optimization_form.is_running() {
+                    " pause optimizer  "
                 } else {
-                    " edit/activate  "
+                    " start/resume optimizer  "
                 }),
                 Span::styled("Esc", Style::default().fg(Color::Cyan)),
-                Span::raw(" close modal/cancel  "),
-                Span::raw(status),
+                Span::raw(" cancel edit  "),
+                Span::raw(format!(
+                    "{} [{}]",
+                    status,
+                    optimization_form.strategy_config().strategy_name()
+                )),
             ])
         }
         ActiveTab::Trades => {
@@ -277,6 +303,53 @@ where
                 Span::raw(" change selected run  "),
                 Span::styled("x", Style::default().fg(Color::Cyan)),
                 Span::raw(" export csv  "),
+                Span::styled("Tab", Style::default().fg(Color::Cyan)),
+                Span::raw(" switch view  "),
+                Span::raw(status),
+            ])
+        }
+        ActiveTab::Leaderboard => {
+            let status =
+                strategy_leaderboard.status_message().map(str::to_string).unwrap_or_else(|| {
+                    if strategy_leaderboard.entries().is_empty() {
+                        "No optimized strategies have been stored yet."
+                    } else {
+                        "Top 3 ranked by test net PnL."
+                    }
+                    .to_string()
+                });
+
+            Line::from(vec![
+                Span::raw(format!("Stored strategies {}", strategy_leaderboard.entries().len())),
+                Span::raw("  "),
+                Span::styled("↑/↓", Style::default().fg(Color::Cyan)),
+                Span::raw(" inspect ranked strategies  "),
+                Span::styled("p", Style::default().fg(Color::Cyan)),
+                Span::raw(" create paper session  "),
+                Span::styled("Tab", Style::default().fg(Color::Cyan)),
+                Span::raw(" switch view  "),
+                Span::raw(status),
+            ])
+        }
+        ActiveTab::PaperTrading => {
+            let status = paper_trading.status_message().map(str::to_string).unwrap_or_else(|| {
+                if paper_trading.sessions().is_empty() {
+                    "Create a paper session from the Leaderboard tab to prepare live execution."
+                        .to_string()
+                } else {
+                    "Review saved paper sessions here. Stop a selected session with x.".to_string()
+                }
+            });
+
+            Line::from(vec![
+                Span::raw(format!("Paper sessions {}", paper_trading.sessions().len())),
+                Span::raw("  "),
+                Span::styled("↑/↓", Style::default().fg(Color::Cyan)),
+                Span::raw(" change selected session  "),
+                Span::styled("r", Style::default().fg(Color::Cyan)),
+                Span::raw(" refresh  "),
+                Span::styled("x", Style::default().fg(Color::Cyan)),
+                Span::raw(" stop selected  "),
                 Span::styled("Tab", Style::default().fg(Color::Cyan)),
                 Span::raw(" switch view  "),
                 Span::raw(status),
@@ -328,9 +401,9 @@ fn draw_strategy_optimization_body(
     area: ratatui::layout::Rect,
     optimization_form: &StrategyOptimizationState,
 ) {
-    let chunks = Layout::default()
+    let columns = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
         .split(area);
 
     let lines = optimization_form
@@ -341,8 +414,28 @@ fn draw_strategy_optimization_body(
             if matches!(
                 field.field,
                 crate::strategy_optimization::OptimizationField::OptimizeButton
+                    | crate::strategy_optimization::OptimizationField::ReplayIncumbentButton
             ) {
-                button_line(prefix, "Optimize", field.selected, Color::Blue)
+                button_line(
+                    prefix,
+                    if matches!(
+                        field.field,
+                        crate::strategy_optimization::OptimizationField::OptimizeButton
+                    ) {
+                        "Optimize / Resume"
+                    } else {
+                        "Replay Incumbent"
+                    },
+                    field.selected,
+                    if matches!(
+                        field.field,
+                        crate::strategy_optimization::OptimizationField::OptimizeButton
+                    ) {
+                        Color::Blue
+                    } else {
+                        Color::Green
+                    },
+                )
             } else if field.selected {
                 Line::from(format!("{prefix}{}: {}", field.field.label(), field.value))
                     .style(Style::default().fg(Color::Yellow).bold())
@@ -354,123 +447,78 @@ fn draw_strategy_optimization_body(
 
     frame.render_widget(
         Paragraph::new(Text::from(lines))
-            .block(Block::default().borders(Borders::ALL).title("Strategy Optimization"))
+            .block(Block::default().borders(Borders::ALL).title(format!(
+                "Strategy Optimization ({})",
+                optimization_form.strategy_config().strategy_name()
+            )))
             .wrap(Wrap { trim: false }),
-        chunks[0],
+        columns[0],
     );
+
+    let workspace = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(16), Constraint::Min(16)])
+        .split(columns[1]);
+    let top = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(workspace[0]);
+    let bottom = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+        .split(workspace[1]);
 
     frame.render_widget(
-        Paragraph::new(Text::from(vec![
-            Line::from("1. Set the range start and end for each parameter."),
-            Line::from("2. Set an initial guess inside each range."),
-            Line::from(
-                "3. Choose whether to rank raw strategy behavior or execution-aware behavior.",
-            ),
-            Line::from("4. Set the training split used to rank candidates before validation."),
-            Line::from("5. Choose what 'best' means using the objective field."),
-            Line::from(
-                "6. Press Optimize to rank candidates on train and validate on the holdout.",
-            ),
-            Line::from(
-                "7. Use validation slices and the minimum trade floor to avoid over-trusting thin results.",
-            ),
-            Line::from(
-                "8. In the popup, inspect the selected candidate and press Enter to replay.",
-            ),
-            Line::from(""),
-            Line::from(format!("Selected field: {}", optimization_form.selected_field().label()))
-                .style(Style::default().fg(Color::Yellow).bold()),
-            Line::from(optimization_form.selected_field_help()),
-        ]))
-        .block(Block::default().borders(Borders::ALL).title("How This Works"))
-        .wrap(Wrap { trim: false }),
-        chunks[1],
+        Paragraph::new(Text::from(optimizer_session_lines(optimization_form)))
+            .block(Block::default().borders(Borders::ALL).title("Optimizer Session"))
+            .wrap(Wrap { trim: false }),
+        top[0],
     );
+    draw_convergence_panel(frame, top[1], optimization_form);
 
-    if optimization_form.has_modal() {
-        let popup_area = centered_rect(72, 55, area);
-        frame.render_widget(Clear, popup_area);
-        let modal_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
-            .split(popup_area);
-        let candidate_lines = optimization_form
+    let mut candidate_lines = validation_first_candidate_intro_lines(
+        optimization_form.mode(),
+        optimization_form.objective().label(),
+    );
+    candidate_lines.extend(
+        optimization_form
             .optimized_candidates()
             .iter()
             .enumerate()
             .flat_map(|(index, candidate)| {
-                ranked_candidate_lines(
-                    index,
-                    candidate,
-                    index == optimization_form.selected_candidate_index(),
-                    optimization_form.mode(),
-                )
+                ranked_candidate_lines(index, candidate, index == 0, optimization_form.mode())
             })
-            .collect::<Vec<_>>();
-        frame.render_widget(
-            Paragraph::new(Text::from(candidate_lines))
-                .block(Block::default().borders(Borders::ALL).title(format!(
-                    "Validation-First Candidates ({})",
+            .collect::<Vec<_>>(),
+    );
+    if optimization_form.optimized_candidates().is_empty() {
+        candidate_lines
+            .push(Line::from("No elite candidates yet. Start the optimizer to build the archive."));
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(candidate_lines))
+            .block(
+                Block::default().borders(Borders::ALL).title(format!(
+                    "Validation-First Archive ({})",
                     optimization_form.mode().label()
-                )))
-                .wrap(Wrap { trim: false }),
-            modal_chunks[0],
-        );
-        frame.render_widget(
-            Paragraph::new(Text::from(selected_candidate_detail_lines(
-                optimization_form.objective().label(),
-                optimization_form.mode(),
-                optimization_form.optimization_window_label(),
-                optimization_form.validation_window_label(),
-                optimization_form.selected_candidate(),
-            )))
-            .block(Block::default().borders(Borders::ALL).title("Selected Candidate"))
+                )),
+            )
             .wrap(Wrap { trim: false }),
-            modal_chunks[1],
-        );
-    }
-
-    if let Some(progress) = optimization_form.running_progress() {
-        let popup_area = centered_rect(52, 24, area);
-        frame.render_widget(Clear, popup_area);
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Min(3)])
-            .margin(1)
-            .split(popup_area);
-        let ratio = if progress.total_candidates == 0 {
-            0.0
-        } else {
-            progress.completed_candidates as f64 / progress.total_candidates as f64
-        };
-        let label = if progress.total_candidates == 0 {
-            "starting".to_string()
-        } else {
-            format!("{}/{} candidates", progress.completed_candidates, progress.total_candidates)
-        };
-
-        frame.render_widget(
-            Block::default().borders(Borders::ALL).title("Optimizer Running"),
-            popup_area,
-        );
-        frame.render_widget(
-            Gauge::default()
-                .block(Block::default().title("Progress"))
-                .gauge_style(Style::default().fg(Color::Blue).bold())
-                .ratio(ratio.clamp(0.0, 1.0))
-                .label(label),
-            chunks[0],
-        );
-        frame.render_widget(
-            Paragraph::new(Text::from(vec![
-                Line::from("The optimizer is evaluating candidates."),
-                Line::from(progress.status.clone()).style(Style::default().fg(Color::Yellow)),
-                Line::from("Replay will unlock automatically when the ranking is ready."),
-            ]))
-            .wrap(Wrap { trim: false }),
-            chunks[2],
-        );
-    }
+        bottom[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Text::from(selected_candidate_detail_lines(
+            optimization_form.objective().label(),
+            optimization_form.mode(),
+            optimization_form.optimization_window_label(),
+            optimization_form.validation_window_label(),
+            optimization_form.test_window_label(),
+            0,
+            optimization_form.incumbent_candidate(),
+        )))
+        .block(Block::default().borders(Borders::ALL).title("Current Incumbent"))
+        .wrap(Wrap { trim: false }),
+        bottom[1],
+    );
 }
 
 fn draw_runs_body(
@@ -538,6 +586,145 @@ fn draw_runs_body(
     frame.render_widget(
         Paragraph::new(Text::from(detail_lines))
             .block(Block::default().borders(Borders::ALL).title("Run Comparison"))
+            .wrap(Wrap { trim: false }),
+        chunks[1],
+    );
+}
+
+fn draw_strategy_leaderboard_body(
+    frame: &mut ratatui::Frame<'_>,
+    area: ratatui::layout::Rect,
+    strategy_leaderboard: &StrategyLeaderboardState,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .split(area);
+
+    let rank_lines = if strategy_leaderboard.entries().is_empty() {
+        vec![Line::from(
+            "No optimized strategies have been recorded yet. Let Strategy Optimization produce archive candidates first.",
+        )]
+    } else {
+        strategy_leaderboard
+            .entries()
+            .iter()
+            .enumerate()
+            .flat_map(|(index, entry)| {
+                let selected = index == strategy_leaderboard.selected_index();
+                let prefix = if selected { "> " } else { "  " };
+                let style = if selected {
+                    Style::default().fg(Color::Yellow).bold()
+                } else {
+                    Style::default()
+                };
+
+                vec![
+                    Line::from(format!(
+                        "{prefix}#{} {}",
+                        index + 1,
+                        entry.strategy_name.replace('_', " ")
+                    ))
+                    .style(style),
+                    Line::from(format!(
+                        "    test net {:.2} | drawdown {:.2} | PF {:.2} | trades {}",
+                        entry.test_realized_pnl,
+                        entry.test_max_drawdown,
+                        entry.test_profit_factor,
+                        entry.test_closed_trades
+                    )),
+                    Line::from(""),
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+
+    frame.render_widget(
+        Paragraph::new(Text::from(rank_lines))
+            .block(Block::default().borders(Borders::ALL).title("Top Optimized Strategies"))
+            .wrap(Wrap { trim: false }),
+        chunks[0],
+    );
+
+    let detail_lines = strategy_leaderboard
+        .selected_entry()
+        .map(strategy_leaderboard_detail_lines)
+        .unwrap_or_else(|| {
+            vec![Line::from("Select or store an optimized strategy to inspect it here.")]
+        });
+
+    frame.render_widget(
+        Paragraph::new(Text::from(detail_lines))
+            .block(Block::default().borders(Borders::ALL).title("Leaderboard Detail"))
+            .wrap(Wrap { trim: false }),
+        chunks[1],
+    );
+}
+
+fn draw_paper_trading_body(
+    frame: &mut ratatui::Frame<'_>,
+    area: ratatui::layout::Rect,
+    paper_trading: &PaperTradingState,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .split(area);
+
+    let list_lines = if paper_trading.sessions().is_empty() {
+        vec![Line::from(
+            "No paper sessions have been created yet. Press p on a leaderboard entry first.",
+        )]
+    } else {
+        paper_trading
+            .sessions()
+            .iter()
+            .enumerate()
+            .flat_map(|(index, session)| {
+                let selected = index == paper_trading.selected_index();
+                let prefix = if selected { "> " } else { "  " };
+                let style = if selected {
+                    Style::default().fg(Color::Yellow).bold()
+                } else {
+                    Style::default()
+                };
+
+                vec![
+                    Line::from(format!(
+                        "{prefix}#{} {} [{}]",
+                        session.id,
+                        session.strategy_name.replace('_', " "),
+                        session.status
+                    ))
+                    .style(style),
+                    Line::from(format!(
+                        "    provider {} | {} {} | source {}",
+                        session.provider,
+                        session.root,
+                        session.timeframe,
+                        session.market_data_source
+                    )),
+                    Line::from(""),
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+
+    frame.render_widget(
+        Paragraph::new(Text::from(list_lines))
+            .block(Block::default().borders(Borders::ALL).title("Paper Sessions"))
+            .wrap(Wrap { trim: false }),
+        chunks[0],
+    );
+
+    let detail_lines =
+        paper_trading.selected_session().map(paper_trading_detail_lines).unwrap_or_else(|| {
+            vec![Line::from("Select or create a paper session to inspect it here.")]
+        });
+
+    frame.render_widget(
+        Paragraph::new(Text::from(detail_lines))
+            .block(Block::default().borders(Borders::ALL).title("Paper Session Detail"))
             .wrap(Wrap { trim: false }),
         chunks[1],
     );
@@ -667,58 +854,30 @@ fn draw_strategy_body(
     area: ratatui::layout::Rect,
     strategy_form: &StrategyFormState,
 ) {
-    let lines = strategy_form
-        .field_views()
-        .into_iter()
-        .flat_map(|field| {
-            let prefix = if field.selected { "> " } else { "  " };
-            let label = if field.selected {
-                Line::from(format!("{prefix}{}: {}", field.field.title(), field.value))
-                    .style(Style::default().fg(Color::Yellow).bold())
-            } else {
-                Line::from(format!("{prefix}{}: {}", field.field.title(), field.value))
-            };
+    let mut lines = vec![
+        Line::from(format!(
+            "Active strategy: {} (press s to switch)",
+            strategy_form.strategy_config().strategy_name()
+        ))
+        .style(Style::default().fg(Color::Cyan).bold()),
+        Line::from(""),
+    ];
+    lines.extend(strategy_form.field_views().into_iter().flat_map(|field| {
+        let prefix = if field.selected { "> " } else { "  " };
+        let label = if field.selected {
+            Line::from(format!("{prefix}{}: {}", field.label, field.value))
+                .style(Style::default().fg(Color::Yellow).bold())
+        } else {
+            Line::from(format!("{prefix}{}: {}", field.label, field.value))
+        };
+        let hint = Line::from(field.hint);
 
-            let hint = Line::from(match field.field {
-                crate::strategy_form::StrategyField::EntryModel => {
-                    "    Standard retest enters the original gap. Inverse retest waits for the gap to fail, then enters the opposite-side retest. Primary respect -> secondary IFVG waits for the higher-timeframe FVG to react, then enters on a lower-timeframe IFVG continuation close."
-                }
-                crate::strategy_form::StrategyField::MinGapPoints => {
-                    "    Minimum size for a detected imbalance."
-                }
-                crate::strategy_form::StrategyField::MinDisplacementPoints => {
-                    "    Minimum middle-candle body size required to form a gap."
-                }
-                crate::strategy_form::StrategyField::MaxGapAgeBars => {
-                    "    Bars to wait before an untouched gap expires."
-                }
-                crate::strategy_form::StrategyField::EntryLevelRatio => {
-                    "    0.0 enters at the near edge, 0.5 at midpoint, 1.0 at the far edge."
-                }
-                crate::strategy_form::StrategyField::SetupTimeframe => {
-                    "    Higher timeframe where the three-candle FVG is detected."
-                }
-                crate::strategy_form::StrategyField::ConfirmationTimeframe => {
-                    "    Lower timeframe used for entry confirmation: either the retest close or the secondary IFVG continuation close, depending on the selected entry model."
-                }
-                crate::strategy_form::StrategyField::EntryWindowStartEt => {
-                    "    New York time when FVG entries are allowed to start triggering."
-                }
-                crate::strategy_form::StrategyField::EntryWindowEndEt => {
-                    "    New York time after which new FVG entries are blocked."
-                }
-                crate::strategy_form::StrategyField::ChartTimeframe => {
-                    "    Aggregated chart view built from the underlying 1m replay stream."
-                }
-            });
-
-            vec![label, hint]
-        })
-        .collect::<Vec<_>>();
+        vec![label, hint]
+    }));
 
     frame.render_widget(
         Paragraph::new(Text::from(lines))
-            .block(Block::default().borders(Borders::ALL).title("Fair Value Gap Strategy"))
+            .block(Block::default().borders(Borders::ALL).title(strategy_form.title()))
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -735,7 +894,7 @@ fn draw_settings_tab_body(
         .flat_map(|field| {
             let prefix = if field.selected { "> " } else { "  " };
             let label = if field.field == SettingsField::ApplyButton {
-                button_line(prefix, "Apply Simulation Settings", field.selected, Color::Green)
+                button_line(prefix, "Apply Replay Settings", field.selected, Color::Green)
             } else if field.selected {
                 Line::from(format!("{prefix}{}: {}", field.field.title(), field.value))
                     .style(Style::default().fg(Color::Yellow).bold())
@@ -754,10 +913,10 @@ fn draw_settings_tab_body(
                     "    Contracts per signal. Each buy or sell signal opens this size."
                 }
                 SettingsField::StopLossPoints => {
-                    "    Attached stop distance in points. Use 0 to disable stop losses."
+                    "    Default stop distance in points. Used only when the active strategy leaves stop loss unset."
                 }
                 SettingsField::TakeProfitPoints => {
-                    "    Attached target distance in points. Use 0 to disable take profits."
+                    "    Default target distance in points. Used only when the active strategy leaves take profit unset."
                 }
                 SettingsField::SlippagePoints => {
                     "    Adverse fill offset applied on every entry and exit fill."
@@ -778,7 +937,7 @@ fn draw_settings_tab_body(
                     "    When on, full execution mode still requires a routing channel before paper entry."
                 }
                 SettingsField::ApplyButton => {
-                    "    Rebuilds replay from bar 1 using the current replay and simulation settings."
+                    "    Rebuilds replay from bar 1 using the current replay settings and guard defaults."
                 }
             });
 
@@ -788,7 +947,7 @@ fn draw_settings_tab_body(
 
     frame.render_widget(
         Paragraph::new(Text::from(lines))
-            .block(Block::default().borders(Borders::ALL).title("Simulation Settings"))
+            .block(Block::default().borders(Borders::ALL).title("Replay And Guard Settings"))
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -886,19 +1045,11 @@ where
         .map(latest_signal_summary)
         .unwrap_or_else(|| "No signal on the latest candle.".to_string());
 
-    let lines = vec![
-        Line::from(format!("Strategy: {}", replay.strategy_name())),
-        Line::from(format!("Entry model: {}", strategy_form.config().entry_model.label())),
-        Line::from(format!(
-            "FVG frames: setup {}m | confirm {}m",
-            strategy_form.config().setup_timeframe_minutes,
-            strategy_form.config().confirmation_timeframe_minutes
-        )),
-        Line::from(format!(
-            "Entry window (ET): {} -> {}",
-            strategy_form.config().entry_window_start_et.format("%H:%M:%S"),
-            strategy_form.config().entry_window_end_et.format("%H:%M:%S")
-        )),
+    let mut lines = vec![Line::from(format!("Strategy: {}", replay.strategy_name()))];
+    lines.extend(
+        strategy_config_overview_lines(strategy_form.strategy_config()).into_iter().map(Line::from),
+    );
+    lines.extend([
         Line::from(format!(
             "Range: {} -> {}",
             request.start.format("%Y-%m-%d %H:%M"),
@@ -936,7 +1087,7 @@ where
             metrics.trade_quality.max_win_streak, metrics.trade_quality.max_loss_streak
         )),
         Line::from(format!(
-            "Simulation: mode {} | size {} | stop {:.2} | target {:.2} | slip {:.2} | fee {:.2}",
+            "Replay defaults: mode {} | size {} | fallback stop {:.2} | fallback target {:.2} | slip {:.2} | fee {:.2}",
             human_execution_mode(simulation.execution_mode),
             simulation.order_size.max(1),
             simulation.stop_loss_points,
@@ -970,7 +1121,7 @@ where
         replay_summary_compare_line(compare_state),
         replay_summary_legend_line(compare_state),
         Line::from(format!("Latest signal: {latest_signal}")),
-    ];
+    ]);
 
     Paragraph::new(Text::from(lines))
         .block(Block::default().borders(Borders::ALL).title("Strategy State"))
@@ -1176,6 +1327,110 @@ fn selected_run_lines(
     lines
 }
 
+fn strategy_leaderboard_detail_lines(entry: &StoredOptimizedStrategyResult) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(entry.strategy_name.clone()).style(Style::default().fg(Color::Yellow).bold()),
+        Line::from(format!(
+            "Recorded: {} | Mode: {} | Objective: {}",
+            entry.recorded_at, entry.optimization_mode, entry.optimization_objective
+        )),
+        Line::from(format!(
+            "Market: {} {} | Test window: {} -> {}",
+            entry.root, entry.timeframe, entry.test_start_at, entry.test_end_at
+        )),
+        Line::from(format!(
+            "Validation score {:.2} | validation objective {:.2} | test objective {:.2}",
+            entry.validation_score, entry.validation_objective_value, entry.test_objective_value
+        )),
+        Line::from(format!(
+            "Test net {:.2} | gross {:.2} | fees {:.2} | drawdown {:.2}",
+            entry.test_realized_pnl,
+            entry.test_gross_realized_pnl,
+            entry.test_commissions_paid,
+            entry.test_max_drawdown
+        )),
+        Line::from(format!(
+            "Trades {} | signals {} | blocked {} | win {:.1}% | PF {:.2} | expectancy {:.2}",
+            entry.test_closed_trades,
+            entry.test_generated_signals,
+            entry.test_blocked_signals,
+            entry.test_win_rate,
+            entry.test_profit_factor,
+            entry.test_expectancy
+        )),
+        Line::from(format!("Average trade net PnL: {:.2}", entry.test_average_trade_net_pnl)),
+        Line::from(""),
+        Line::from("Strategy config:").style(Style::default().bold()),
+    ];
+
+    lines.extend(strategy_leaderboard_config_lines(entry));
+    lines
+}
+
+fn strategy_leaderboard_config_lines(entry: &StoredOptimizedStrategyResult) -> Vec<Line<'static>> {
+    match serde_json::from_str::<ReplayStrategyConfig>(&entry.strategy_config_json) {
+        Ok(config) => std::iter::once(Line::from(format!("Kind: {}", config.strategy_name())))
+            .chain(strategy_config_detail_lines(config).into_iter().map(Line::from))
+            .collect(),
+        Err(_) => vec![
+            Line::from("Stored strategy config could not be decoded."),
+            Line::from(entry.strategy_config_json.clone()),
+        ],
+    }
+}
+
+fn paper_trading_detail_lines(session: &StoredPaperTradingSession) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(format!("Session #{}", session.id))
+            .style(Style::default().fg(Color::Yellow).bold()),
+        Line::from(format!(
+            "Status: {} | Provider: {} | Source: {}",
+            session.status, session.provider, session.market_data_source
+        )),
+        Line::from(format!(
+            "Strategy: {} | Signature: {}",
+            session.strategy_name, session.strategy_signature
+        )),
+        Line::from(format!(
+            "Market: {} {} | Selected test window: {} -> {}",
+            session.root,
+            session.timeframe,
+            session.selected_test_start_at,
+            session.selected_test_end_at
+        )),
+        Line::from(format!("Created: {} | Updated: {}", session.created_at, session.updated_at)),
+    ];
+
+    if let Some(started_at) = &session.started_at {
+        lines.push(Line::from(format!("Started at: {started_at}")));
+    }
+    if let Some(stopped_at) = &session.stopped_at {
+        lines.push(Line::from(format!("Stopped at: {stopped_at}")));
+    }
+    if let Some(latest_error) = &session.latest_error {
+        lines.push(
+            Line::from(format!("Latest error: {latest_error}"))
+                .style(Style::default().fg(Color::LightRed)),
+        );
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from("Strategy config:").style(Style::default().bold()));
+    lines.extend(
+        match serde_json::from_str::<ReplayStrategyConfig>(&session.strategy_config_json) {
+            Ok(config) => std::iter::once(Line::from(format!("Kind: {}", config.strategy_name())))
+                .chain(strategy_config_detail_lines(config).into_iter().map(Line::from))
+                .collect(),
+            Err(_) => vec![
+                Line::from("Stored strategy config could not be decoded."),
+                Line::from(session.strategy_config_json.clone()),
+            ],
+        },
+    );
+
+    lines
+}
+
 fn ranked_candidate_lines(
     index: usize,
     candidate: &OptimizationCandidate,
@@ -1189,21 +1444,21 @@ fn ranked_candidate_lines(
     let (summary, secondary, tertiary, quaternary) = match optimization_mode {
         crate::strategy_optimization::OptimizationMode::StrategyOnly => (
             format!(
-                "{prefix}#{rank}  rank {validation:.2} | raw {raw_validation:.2} | train {score:.2}",
+                "{prefix}validation rank #{rank} | validation score {validation:.2} | validation objective {validation_objective:.2} | training objective {training_objective:.2}",
                 rank = index + 1,
                 validation = candidate.validation_score,
-                raw_validation = candidate.validation_objective_value,
-                score = candidate.score
+                validation_objective = candidate.validation_objective_value,
+                training_objective = candidate.score,
             ),
             format!(
-                "    validate raw {validate_raw} | train raw {train_raw} | train rank #{train_rank}",
+                "    raw signals: validation {validate_raw} | training {train_raw} | training rank #{train_rank}",
                 validate_raw = candidate.validation_raw_signal_count,
                 train_raw = candidate.raw_signal_count,
                 train_rank = candidate.training_rank
             ),
             instability,
             format!(
-                "    validate slices {support}/{count} | stable {stability:.0}% | delta {delta:+.2}",
+                "    validation slices {support}/{count} supporting | stability {stability:.0}% | validation minus training score {delta:+.2}",
                 support = candidate.validation_supporting_slices,
                 count = candidate.validation_slice_count,
                 delta = validation_delta,
@@ -1212,20 +1467,20 @@ fn ranked_candidate_lines(
         ),
         crate::strategy_optimization::OptimizationMode::ExecutionAware => (
             format!(
-                "{prefix}#{rank}  rank {validation:.2} | raw {raw_validation:.2} | train {score:.2}",
+                "{prefix}validation rank #{rank} | validation score {validation:.2} | validation objective {validation_objective:.2} | training objective {training_objective:.2}",
                 rank = index + 1,
                 validation = candidate.validation_score,
-                raw_validation = candidate.validation_objective_value,
-                score = candidate.score,
+                validation_objective = candidate.validation_objective_value,
+                training_objective = candidate.score,
             ),
             format!(
-                "    validate net {validate_net:.2} | drawdown {validate_drawdown:.2} | train rank #{train_rank}",
+                "    validation net PnL {validate_net:.2} | validation drawdown {validate_drawdown:.2} | training rank #{train_rank}",
                 validate_net = candidate.validation_realized_pnl,
                 validate_drawdown = candidate.validation_max_drawdown,
                 train_rank = candidate.training_rank
             ),
             format!(
-                "    validate actionable {validation_actionable} | train actionable {actionable} | {instability}",
+                "    actionable signals: validation {validation_actionable} | training {actionable} | {instability}",
                 validation_actionable = candidate
                     .validation_generated_signals
                     .saturating_sub(candidate.validation_blocked_signals),
@@ -1233,7 +1488,7 @@ fn ranked_candidate_lines(
                 instability = instability,
             ),
             format!(
-                "    validate win {win:.1}% | pf {pf:.2} | exp {expectancy:.2} | stable {stability:.0}%",
+                "    validation win rate {win:.1}% | profit factor {pf:.2} | expectancy {expectancy:.2} | stability {stability:.0}%",
                 win = candidate.validation_win_rate,
                 pf = candidate.validation_profit_factor,
                 expectancy = candidate.validation_expectancy,
@@ -1252,10 +1507,185 @@ fn ranked_candidate_lines(
     vec![
         Line::from(summary).style(style),
         Line::from(secondary),
-        Line::from(tertiary),
-        Line::from(quaternary).style(tertiary_style),
+        Line::from(tertiary).style(tertiary_style),
+        Line::from(quaternary),
         Line::from(""),
     ]
+}
+
+fn optimizer_session_lines(optimization_form: &StrategyOptimizationState) -> Vec<Line<'static>> {
+    let Some(session) = optimization_form.optimizer_session() else {
+        return vec![
+            Line::from("1. Set the range start and end for each parameter."),
+            Line::from("2. Set an initial guess inside each range."),
+            Line::from("3. Choose strategy-only or execution-aware scoring."),
+            Line::from("4. Choose the generation budget and validation trade floor."),
+            Line::from("5. Press Optimize or s to start the evolutionary search."),
+            Line::from(
+                "6. In execution-aware mode, the archive prefers candidates that clear validation/test health checks before comparing validation scores. Replay uses the held-out final 3-month test window.",
+            ),
+            Line::from(""),
+            Line::from(format!("Selected field: {}", optimization_form.selected_field().label()))
+                .style(Style::default().fg(Color::Yellow).bold()),
+            Line::from(optimization_form.selected_field_help()),
+        ];
+    };
+
+    let total_budget = session.generation_budget + session.survivor_budget;
+    let progress_ratio = if total_budget == 0 {
+        0.0
+    } else {
+        session.generation_progress as f64 / total_budget as f64
+    };
+    let incumbent_summary = session
+        .incumbent
+        .as_ref()
+        .map(|candidate| {
+            format!(
+                "Current best: {} | validation score {:.2} | validation objective {:.2} | train objective {:.2}",
+                if candidate_promotion_ready(candidate) { "promotion-ready" } else { "not ready" },
+                candidate.validation_score,
+                candidate.validation_objective_value,
+                candidate.score
+            )
+        })
+        .unwrap_or_else(|| "Current best: waiting for the first validated survivor.".to_string());
+
+    vec![
+        Line::from(format!(
+            "Status: {} | Strategy {}",
+            session.status.label(),
+            session.search_space.strategy_config.strategy_name()
+        ))
+        .style(Style::default().fg(Color::Cyan).bold()),
+        Line::from(format!(
+            "Generation {} | phase {} | progress {}/{}",
+            session.generation, session.current_phase, session.generation_progress, total_budget
+        )),
+        Line::from(format!(
+            "Evaluations: total {} | per-second {:.2} | survivors {}",
+            session.total_evaluations, session.evaluations_per_second, session.survivor_budget
+        )),
+        Line::from(format!(
+            "Windows: train {} | validation {} | test {}",
+            optimization_form.optimization_window_label(),
+            optimization_form.validation_window_label(),
+            optimization_form.test_window_label()
+        )),
+        Line::from(format!("Ranking rule: {}", validation_ranking_rule(optimization_form.mode()))),
+        Line::from(format!(
+            "Generation completion: {:.0}%",
+            progress_ratio.clamp(0.0, 1.0) * 100.0
+        )),
+        Line::from(incumbent_summary).style(Style::default().fg(Color::Yellow).bold()),
+        Line::from(session.latest_status.clone()),
+        Line::from(""),
+        Line::from(
+            "Pause with s, replay the incumbent from the held-out 3-month test window, then return here and press s again to keep evolving from the current winner.",
+        ),
+    ]
+}
+
+fn draw_convergence_panel(
+    frame: &mut ratatui::Frame<'_>,
+    area: ratatui::layout::Rect,
+    optimization_form: &StrategyOptimizationState,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(4),
+            Constraint::Length(4),
+            Constraint::Min(3),
+        ])
+        .split(area);
+
+    frame.render_widget(Block::default().borders(Borders::ALL).title("Convergence"), area);
+
+    let Some(session) = optimization_form.optimizer_session() else {
+        frame.render_widget(
+            Paragraph::new(Text::from(vec![
+                Line::from("Best and median validation scores per generation will appear here once the search starts."),
+                Line::from("A rising best-score line with a stabilizing median line usually means the search is converging."),
+            ]))
+            .wrap(Wrap { trim: false }),
+            chunks[3],
+        );
+        return;
+    };
+
+    let total_budget = session.generation_budget + session.survivor_budget;
+    let ratio = if total_budget == 0 {
+        0.0
+    } else {
+        session.generation_progress as f64 / total_budget as f64
+    };
+    frame.render_widget(
+        Gauge::default()
+            .block(Block::default().title("Generation Progress"))
+            .gauge_style(Style::default().fg(Color::Blue).bold())
+            .ratio(ratio.clamp(0.0, 1.0))
+            .label(format!("{}/{}", session.generation_progress, total_budget)),
+        chunks[0],
+    );
+
+    let best_series = sparkline_points(
+        session.convergence.iter().map(|point| point.best_validation_score).collect::<Vec<_>>(),
+    );
+    frame.render_widget(
+        Sparkline::default()
+            .block(Block::default().title("Best Validation Score / Generation"))
+            .data(&best_series)
+            .style(Style::default().fg(Color::Yellow)),
+        chunks[1],
+    );
+
+    let median_series = sparkline_points(
+        session.convergence.iter().map(|point| point.median_validation_score).collect::<Vec<_>>(),
+    );
+    frame.render_widget(
+        Sparkline::default()
+            .block(Block::default().title("Median Validation Score / Generation"))
+            .data(&median_series)
+            .style(Style::default().fg(Color::Cyan)),
+        chunks[2],
+    );
+
+    let latest_point = session.convergence.last();
+    let detail_lines = vec![
+        Line::from(format!(
+            "Generations completed: {} | archive size {}",
+            session.convergence.len(),
+            session.elite_candidates.len()
+        )),
+        Line::from(match latest_point {
+            Some(point) => format!(
+                "Latest generation: best {:.2} | median {:.2} | incumbent {:.2}",
+                point.best_validation_score,
+                point.median_validation_score,
+                point.incumbent_validation_score
+            ),
+            None => "Latest generation: waiting for the first completed generation.".to_string(),
+        }),
+    ];
+    frame.render_widget(
+        Paragraph::new(Text::from(detail_lines)).wrap(Wrap { trim: false }),
+        chunks[3],
+    );
+}
+
+fn sparkline_points(values: Vec<f64>) -> Vec<u64> {
+    if values.is_empty() {
+        return vec![0];
+    }
+    let min = values.iter().copied().fold(f64::INFINITY, |current, value| current.min(value));
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, |current, value| current.max(value));
+    if (max - min).abs() < f64::EPSILON {
+        return vec![50; values.len()];
+    }
+
+    values.into_iter().map(|value| (((value - min) / (max - min)) * 100.0).round() as u64).collect()
 }
 
 fn selected_candidate_detail_lines(
@@ -1263,55 +1693,64 @@ fn selected_candidate_detail_lines(
     optimization_mode: crate::strategy_optimization::OptimizationMode,
     optimization_window_label: &str,
     validation_window_label: &str,
+    test_window_label: &str,
+    selected_candidate_index: usize,
     candidate: Option<&OptimizationCandidate>,
 ) -> Vec<Line<'static>> {
     let Some(candidate) = candidate else {
-        return vec![Line::from("Select a candidate to inspect it.")];
+        return vec![Line::from(
+            "No incumbent is available yet. Start the optimizer and wait for the first validated survivor.",
+        )];
     };
     let actionable_signals = candidate.generated_signals.saturating_sub(candidate.blocked_signals);
+    let instability_label = candidate_instability_label(candidate, optimization_mode);
+    let promotion_status = if candidate_promotion_ready(candidate) {
+        Line::from(
+            "Promotion status: ready for replay/live review. Validation and test both cleared the current health checks.",
+        )
+        .style(Style::default().fg(Color::Green).bold())
+    } else {
+        Line::from(
+            "Promotion status: not ready. The archive can still show this candidate, but the health guardrails did not all clear yet.",
+        )
+        .style(Style::default().fg(Color::LightRed).bold())
+    };
 
     let mut lines = vec![
+        Line::from(
+            "This pane explains why the current incumbent is leading the validation-first archive.",
+        )
+        .style(Style::default().fg(Color::Cyan)),
+        Line::from(
+            "Validation rank is the incumbent's position inside the elite archive after holdout scoring and health filtering. Training rank is shown separately to help spot overfitting.",
+        ),
+        Line::from("Abbreviations: PnL = profit and loss, PF = profit factor, EXP = expectancy (average net PnL per trade)."),
+        Line::from(""),
         Line::from(format!("Scope: {} | Objective: {objective_label}", optimization_mode.label()))
             .style(Style::default().fg(Color::Yellow).bold()),
-        Line::from(format!("Validation-first rank | train rank #{}", candidate.training_rank)),
         Line::from(format!(
-            "Saved runs: {} | {}",
-            candidate.saved_run_name, candidate.validation_run_name
+            "Validation rank #{} | training rank #{}",
+            selected_candidate_index + 1,
+            candidate.training_rank
         )),
-        Line::from(format!("Config: model {}", candidate.config.entry_model.label())),
-        Line::from(format!(
-            "Config: gap {:.2} | displacement {:.2}",
-            candidate.config.min_gap_points, candidate.config.min_displacement_points
-        )),
-        Line::from(format!(
-            "Config: age {} | entry {:.2}",
-            candidate.config.max_gap_age_bars, candidate.config.entry_level_ratio
-        )),
-        Line::from(format!(
-            "Frames: setup {}m | confirm {}m",
-            candidate.config.setup_timeframe_minutes,
-            candidate.config.confirmation_timeframe_minutes
-        )),
-        Line::from(format!(
-            "Entry window (ET): {} -> {}",
-            candidate.config.entry_window_start_et.format("%H:%M:%S"),
-            candidate.config.entry_window_end_et.format("%H:%M:%S")
-        )),
-        Line::from(""),
+        Line::from(format!("Strategy: {}", candidate.config.strategy_name())),
         Line::from(format!("Train window: {optimization_window_label}")),
         Line::from(format!("Validation window: {validation_window_label}")),
+        Line::from(format!("Test window: {test_window_label}")),
         Line::from(""),
+        Line::from(validation_ranking_rule(optimization_mode)).style(Style::default().bold()),
         Line::from(match optimization_mode {
             crate::strategy_optimization::OptimizationMode::StrategyOnly => format!(
-                "Replay goal: inspect the validation window first, then toggle to training with w.",
+                "Criteria used: validation raw-signal count first, then slice-stability penalties.",
             ),
             crate::strategy_optimization::OptimizationMode::ExecutionAware => format!(
-                "Replay goal: inspect validation first, then compare against training with w.",
+                "Criteria used: promotion-ready candidates first, then validation score after trade-count and stability penalties.",
             ),
         })
         .style(Style::default().bold()),
-        Line::from(candidate_instability_label(candidate, optimization_mode)).style(
-            if candidate_instability_label(candidate, optimization_mode).starts_with("Watch") {
+        Line::from("Replay goal: inspect the untouched 3-month test window first, then toggle across the exact disjoint validation and training windows with w.").style(Style::default().bold()),
+        Line::from(instability_label.clone()).style(
+            if instability_label.starts_with("Watch") {
                 Style::default().fg(Color::LightRed).bold()
             } else {
                 Style::default().fg(Color::Green)
@@ -1350,11 +1789,35 @@ fn selected_candidate_detail_lines(
             )
         )),
     ];
+    let mut config_lines = strategy_config_detail_lines(candidate.config)
+        .into_iter()
+        .map(|line| Line::from(format!("Config: {line}")))
+        .collect::<Vec<_>>();
+    config_lines.push(promotion_status.clone());
+    config_lines.push(Line::from(""));
+    lines.splice(4..4, config_lines);
 
     match optimization_mode {
         crate::strategy_optimization::OptimizationMode::StrategyOnly => {
             lines.push(Line::from(format!(
-                "Validation rank {:.2} | Raw objective {:.2} | Raw signals {}",
+                "Test objective {:.2} | Test raw signals {}",
+                candidate.test_objective_value, candidate.test_raw_signal_count
+            )));
+            lines.push(Line::from(format!(
+                "Test success rate {:.1}% | Closed trades {} | Avg trade {:.2}",
+                candidate.test_win_rate,
+                candidate.test_closed_trades,
+                candidate.test_average_trade_net_pnl
+            )));
+            lines.push(Line::from(format!(
+                "Test payoff {:.2} | Profit factor {:.2} | Expectancy {:.2}",
+                candidate.test_payoff_ratio,
+                candidate.test_profit_factor,
+                candidate.test_expectancy
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!(
+                "Validation score {:.2} | Validation objective {:.2} | Validation raw signals {}",
                 candidate.validation_score,
                 candidate.validation_objective_value,
                 candidate.validation_raw_signal_count
@@ -1372,7 +1835,7 @@ fn selected_candidate_detail_lines(
                 candidate.validation_expectancy
             )));
             lines.push(Line::from(format!(
-                "Train score {:.2} | Train objective {:.2} | Train raw {} | delta {:+.2}",
+                "Training score {:.2} | Training objective {:.2} | Training raw signals {} | delta {:+.2}",
                 candidate.score,
                 candidate.objective_value,
                 candidate.raw_signal_count,
@@ -1415,7 +1878,32 @@ fn selected_candidate_detail_lines(
         }
         crate::strategy_optimization::OptimizationMode::ExecutionAware => {
             lines.push(Line::from(format!(
-                "Validation rank {:.2} | Objective {:.2} | Net {:.2} | Drawdown {:.2}",
+                "Test objective {:.2} | Test net PnL {:.2} | Test drawdown {:.2}",
+                candidate.test_objective_value,
+                candidate.test_realized_pnl,
+                candidate.test_max_drawdown,
+            )));
+            lines.push(Line::from(format!(
+                "Test success rate {:.1}% | Closed trades {} | Avg trade {:.2}",
+                candidate.test_win_rate,
+                candidate.test_closed_trades,
+                candidate.test_average_trade_net_pnl
+            )));
+            lines.push(Line::from(format!(
+                "Test payoff {:.2} | Profit factor {:.2} | Expectancy {:.2}",
+                candidate.test_payoff_ratio,
+                candidate.test_profit_factor,
+                candidate.test_expectancy
+            )));
+            lines.push(Line::from(format!(
+                "Test signals {} | Actionable {} | Blocked {}",
+                candidate.test_generated_signals,
+                candidate.test_generated_signals.saturating_sub(candidate.test_blocked_signals),
+                candidate.test_blocked_signals
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!(
+                "Validation score {:.2} | Validation objective {:.2} | Validation net PnL {:.2} | Validation drawdown {:.2}",
                 candidate.validation_score,
                 candidate.validation_objective_value,
                 candidate.validation_realized_pnl,
@@ -1442,7 +1930,7 @@ fn selected_candidate_detail_lines(
                 candidate.validation_blocked_signals
             )));
             lines.push(Line::from(format!(
-                "Train score {:.2} | Objective {:.2} | Net {:.2} | Drawdown {:.2} | delta {:+.2}",
+                "Training score {:.2} | Training objective {:.2} | Training net PnL {:.2} | Training drawdown {:.2} | delta {:+.2}",
                 candidate.score,
                 candidate.objective_value,
                 candidate.realized_pnl,
@@ -1478,12 +1966,50 @@ fn selected_candidate_detail_lines(
     lines.push(Line::from(""));
     lines.extend(validation_guardrail_lines(candidate));
     lines.push(Line::from(""));
-    lines.push(button_line("  ", "Replay Selected Candidate", false, Color::Green));
+    lines.push(button_line("  ", "Replay Current Incumbent", false, Color::Green));
     lines.push(Line::from(
-        "  Press Enter to load the candidate and start on the validation window. Press w in Replay to switch windows.",
+        "  Press Enter on Replay incumbent to load the current best and start on the held-out 3-month test window. Press w in Replay to switch windows.",
     ));
 
     lines
+}
+
+fn validation_first_candidate_intro_lines(
+    optimization_mode: crate::strategy_optimization::OptimizationMode,
+    objective_label: &str,
+) -> Vec<Line<'static>> {
+    vec![
+        Line::from("These candidates are ranked on validation data, not training data.")
+            .style(Style::default().fg(Color::Cyan)),
+        Line::from(
+            "Left-list order = final validation score, highest first. Training rank is shown only as context.",
+        ),
+        Line::from(format!(
+            "The three headline numbers are: validation score | validation objective | training objective. Objective = {}.",
+            objective_label
+        )),
+        Line::from(
+            "The optimizer first screens all candidates on training, then fully validates/tests only the strongest training survivors.",
+        ),
+        Line::from(
+            "The final 3 calendar months are held out as test data, and train/validation/test remain disjoint windows throughout optimization and replay.",
+        ),
+        Line::from(validation_ranking_rule(optimization_mode)),
+        Line::from(""),
+    ]
+}
+
+fn validation_ranking_rule(
+    optimization_mode: crate::strategy_optimization::OptimizationMode,
+) -> &'static str {
+    match optimization_mode {
+        crate::strategy_optimization::OptimizationMode::StrategyOnly => {
+            "Final validation score starts from validation raw-signal count and then subtracts instability penalties."
+        }
+        crate::strategy_optimization::OptimizationMode::ExecutionAware => {
+            "The archive prefers candidates that clear validation/test health checks and sane exit geometry, then ranks them by validation score after trade-count and stability penalties."
+        }
+    }
 }
 
 fn replay_compare_summary(compare_state: &ReplayCompareState) -> String {
@@ -1616,17 +2142,20 @@ where
 fn walk_forward_summary_line(optimization_form: &StrategyOptimizationState) -> Line<'static> {
     let Some(candidate) = optimization_form.applied_candidate() else {
         return Line::from(
-            "Walk-forward: apply an optimized candidate to keep its train/validation context in Replay.",
+            "Walk-forward: apply an optimized candidate to keep its train/validation/test context in Replay.",
         );
     };
 
     Line::from(format!(
-        "Walk-forward: replaying {} | train {:.2} on {} | validate {:.2} on {}",
+        "Walk-forward: {} replaying {} | train {:.2} on {} | validate {:.2} on {} | test {:.2} on {}",
+        candidate.config.strategy_name(),
         optimization_form.applied_replay_focus().label(),
         candidate.score,
         optimization_form.optimization_window_label(),
         candidate.validation_score,
-        optimization_form.validation_window_label()
+        optimization_form.validation_window_label(),
+        candidate.test_objective_value,
+        optimization_form.test_window_label()
     ))
 }
 
@@ -1664,6 +2193,38 @@ fn candidate_instability_label(
 
 fn block_rate(generated_signals: usize, blocked_signals: usize) -> f64 {
     if generated_signals == 0 { 0.0 } else { blocked_signals as f64 / generated_signals as f64 }
+}
+
+const MIN_EXIT_REWARD_TO_RISK_RATIO: f64 = 0.75;
+const MAX_EXIT_REWARD_TO_RISK_RATIO: f64 = 5.0;
+const MIN_PROMOTION_STABILITY_SCORE: f64 = 55.0;
+
+fn candidate_exit_ratio(candidate: &OptimizationCandidate) -> Option<f64> {
+    let trade_management = strategy_trade_management(candidate.config);
+
+    if trade_management.stop_loss_points <= f64::EPSILON
+        || trade_management.reward_multiple() <= f64::EPSILON
+    {
+        None
+    } else {
+        Some(trade_management.reward_multiple())
+    }
+}
+
+fn candidate_promotion_ready(candidate: &OptimizationCandidate) -> bool {
+    candidate.validation_trade_floor_met
+        && candidate.validation_stability_score >= MIN_PROMOTION_STABILITY_SCORE
+        && candidate.validation_realized_pnl > 0.0
+        && candidate.validation_closed_trades > 0
+        && candidate.validation_profit_factor > 1.0
+        && candidate.validation_expectancy > 0.0
+        && candidate.test_closed_trades > 0
+        && candidate.test_realized_pnl > 0.0
+        && candidate.test_profit_factor > 1.0
+        && candidate.test_expectancy > 0.0
+        && candidate_exit_ratio(candidate).is_some_and(|ratio| {
+            ratio >= MIN_EXIT_REWARD_TO_RISK_RATIO && ratio <= MAX_EXIT_REWARD_TO_RISK_RATIO
+        })
 }
 
 fn validation_guardrail_lines(candidate: &OptimizationCandidate) -> Vec<Line<'static>> {
@@ -1727,11 +2288,71 @@ fn validation_guardrail_lines(candidate: &OptimizationCandidate) -> Vec<Line<'st
             .style(Style::default().fg(Color::LightRed).bold()),
         );
     }
+    if candidate.test_closed_trades == 0 {
+        lines.push(
+            Line::from(
+                "Guardrail: the held-out 3-month test window closed no trades, so there is no forward-style confirmation yet.",
+            )
+            .style(Style::default().fg(Color::LightRed).bold()),
+        );
+    } else {
+        if candidate.test_realized_pnl <= 0.0 {
+            lines.push(
+                Line::from(format!(
+                    "Guardrail: test net PnL is {:.2}. The candidate did not stay profitable on the untouched 3-month test window.",
+                    candidate.test_realized_pnl
+                ))
+                .style(Style::default().fg(Color::LightRed).bold()),
+            );
+        }
+        if candidate.test_profit_factor <= 1.0 {
+            lines.push(
+                Line::from(format!(
+                    "Guardrail: test profit factor is {:.2}, so forward-style gross losses still outweigh gross profits.",
+                    candidate.test_profit_factor
+                ))
+                .style(Style::default().fg(Color::LightRed).bold()),
+            );
+        }
+        if candidate.test_expectancy <= 0.0 {
+            lines.push(
+                Line::from(format!(
+                    "Guardrail: test expectancy is {:.2} per trade, so average trade quality did not hold up on the untouched 3-month test window.",
+                    candidate.test_expectancy
+                ))
+                .style(Style::default().fg(Color::LightRed).bold()),
+            );
+        }
+    }
+    match candidate_exit_ratio(candidate) {
+        Some(ratio)
+            if ratio < MIN_EXIT_REWARD_TO_RISK_RATIO || ratio > MAX_EXIT_REWARD_TO_RISK_RATIO =>
+        {
+            lines.push(
+                Line::from(format!(
+                    "Guardrail: target/stop ratio is {:.2}x, outside the optimizer health band of {:.2}x to {:.2}x.",
+                    ratio,
+                    MIN_EXIT_REWARD_TO_RISK_RATIO,
+                    MAX_EXIT_REWARD_TO_RISK_RATIO
+                ))
+                .style(Style::default().fg(Color::LightRed).bold()),
+            );
+        }
+        None => {
+            lines.push(
+                Line::from(
+                    "Guardrail: stop and target must both be positive before this candidate is considered promotion-ready.",
+                )
+                .style(Style::default().fg(Color::LightRed).bold()),
+            );
+        }
+        Some(_) => {}
+    }
 
     if lines.is_empty() {
         lines.push(
             Line::from(
-                "Guardrail: validation cleared the basic checks for trade count, expectancy, and profit factor.",
+                "Guardrail: validation and test both cleared the basic checks for trade count, expectancy, profit factor, and exit geometry.",
             )
             .style(Style::default().fg(Color::Green)),
         );
@@ -1813,6 +2434,7 @@ fn format_signed_usize(current: usize, previous: usize) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn centered_rect(
     percent_x: u16,
     percent_y: u16,
@@ -1986,9 +2608,14 @@ fn position_label(side: PositionSide) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn format_bars_per_second(duration: std::time::Duration) -> String {
-    let bars_per_second = 1.0 / duration.as_secs_f64();
-    let formatted = format!("{bars_per_second:.2}");
+    format_rate(1.0 / duration.as_secs_f64())
+}
+
+#[cfg(test)]
+fn format_rate(rate: f64) -> String {
+    let formatted = format!("{rate:.2}");
 
     formatted.trim_end_matches('0').trim_end_matches('.').to_string()
 }
@@ -1996,11 +2623,12 @@ fn format_bars_per_second(duration: std::time::Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        candle_lines, event_lines, format_bars_per_second, replay_compare_summary,
+        candle_lines, event_lines, format_bars_per_second, format_rate, replay_compare_summary,
         replay_summary_compare_line, replay_summary_legend_line,
     };
     use crate::bar_aggregation::ChartBar;
     use crate::replay_compare::{ReplayCompareOverlay, ReplayCompareState, ReplaySignalMarker};
+    use crate::strategy_form::ReplayStrategyConfig;
     use chrono::{TimeZone, Utc};
     use std::time::Duration;
     use tradebot_backtest::ReplayEvent;
@@ -2059,6 +2687,7 @@ mod tests {
         assert_eq!(format_bars_per_second(Duration::from_millis(1000)), "1");
         assert_eq!(format_bars_per_second(Duration::from_millis(500)), "2");
         assert_eq!(format_bars_per_second(Duration::from_millis(2500)), "0.4");
+        assert_eq!(format_rate(12345.678), "12345.68");
     }
 
     #[test]
@@ -2101,8 +2730,8 @@ mod tests {
         ReplayCompareOverlay {
             base_label: "Previous".to_string(),
             candidate_label: "Optimized".to_string(),
-            base_config: FairValueGapConfig::default(),
-            candidate_config: FairValueGapConfig::default(),
+            base_config: ReplayStrategyConfig::FairValueGap(FairValueGapConfig::default()),
+            candidate_config: ReplayStrategyConfig::FairValueGap(FairValueGapConfig::default()),
             base_signals: vec![ReplaySignalMarker {
                 generated_at: Utc.with_ymd_and_hms(2026, 3, 9, 14, 0, 0).unwrap(),
                 side: SignalSide::Long,

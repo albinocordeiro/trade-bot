@@ -259,7 +259,7 @@ mod tests {
     use super::aggregate_chart_bars;
     use crate::{
         replay_compare::{ReplayCompareOverlay, ReplaySignalMarker},
-        strategy_form::ChartTimeframe,
+        strategy_form::{ChartTimeframe, ReplayStrategyConfig},
     };
     use chrono::{TimeZone, Utc};
     use tradebot_backtest::ExecutedRecommendation;
@@ -309,8 +309,8 @@ mod tests {
         let compare_overlay = ReplayCompareOverlay {
             base_label: "Previous".to_string(),
             candidate_label: "Optimized".to_string(),
-            base_config: FairValueGapConfig::default(),
-            candidate_config: FairValueGapConfig::default(),
+            base_config: ReplayStrategyConfig::FairValueGap(FairValueGapConfig::default()),
+            candidate_config: ReplayStrategyConfig::FairValueGap(FairValueGapConfig::default()),
             base_signals: vec![ReplaySignalMarker {
                 generated_at: bars[0].timestamp,
                 side: SignalSide::Long,

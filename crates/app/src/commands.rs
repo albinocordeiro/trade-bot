@@ -1,7 +1,17 @@
-use crate::{cli::Command, config::AppConfig};
+use crate::{
+    cli::{CliPaperProvider, Command, PaperCommand},
+    config::AppConfig,
+    optimizer_strategy,
+};
 use anyhow::{Result, bail};
-use chrono::{DateTime, TimeZone, Utc};
-use std::{collections::VecDeque, fs, path::PathBuf, sync::mpsc, thread};
+use chrono::{DateTime, Datelike, TimeZone, Utc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, VecDeque},
+    fs,
+    path::PathBuf,
+    time::Instant,
+};
 use tradebot_backtest::{
     BacktestConfig, BacktestReplay, BacktestReport, BacktestService, TradeQualityMetrics,
     analyze_realized_pnls,
@@ -10,27 +20,36 @@ use tradebot_data::{
     DatabentoHistoricalApi, DatabentoHistoricalSource, DatabentoImportRequest, ImportedBar,
 };
 use tradebot_domain::{
-    Bar, ContractRoot, DeliveryChannel, ReplayExecutionMode, RiskSnapshot, SimulationSettings,
-    Timeframe,
+    Bar, ContractRoot, DeliveryChannel, PaperTradingEventLevel, PaperTradingProvider,
+    PaperTradingSessionStatus, ReplayExecutionMode, RiskSnapshot, SimulationSettings, Timeframe,
 };
 use tradebot_engine::{
     HistoricalDataRequest, NotificationSender, QuarterlyRollPolicy, SignalPipeline,
     StaticPropRuleGuard,
 };
 use tradebot_execution::{AlertExecutionSink, TelegramSender, TwilioSmsSender};
-use tradebot_storage::{BacktestRunMetadata, SqliteRepository, StoredMarketBar};
-use tradebot_strategy_sdk::{FairValueGapConfig, FairValueGapStrategy, Strategy};
+use tradebot_storage::{
+    BacktestRunMetadata, OptimizedStrategyResultRecord, PaperTradingSessionRecord,
+    SqliteRepository, StoredMarketBar, StoredOptimizedStrategyResult,
+};
+use tradebot_strategy_sdk::{Strategy, StrategyManifest, StrategyRegistry};
 use tradebot_tui::{
-    ChartTimeframe, OptimizationCandidate, OptimizationFloatRange, OptimizationIntegerRange,
-    OptimizationMode, OptimizationObjective, OptimizationOutcome, OptimizationProgress,
-    OptimizationSearchSpace, OptimizationSignalPreview, OptimizationTradePreview,
-    OptimizationWindow, PlaybackSettings, ReplayCompareOverlay, ReplaySignalMarker,
-    run_replay_dashboard,
+    ChartTimeframe, OptimizationCandidate, OptimizationFloatRange, OptimizationGenerationPoint,
+    OptimizationMode, OptimizationObjective, OptimizationSearchSpace, OptimizationSessionSnapshot,
+    OptimizationSessionStatus, OptimizationSignalPreview, OptimizationTradePreview,
+    OptimizationWindow, PlaybackSettings, ReplayCompareOverlay, ReplayOptimizer,
+    ReplaySignalMarker, ReplayStrategyConfig, manifest_for_replay_strategy_config,
+    replay_strategy_config_from_manifest, run_replay_dashboard, strategy_trade_management,
 };
 
 const SIGNAL_CONTEXT_BARS: usize = 24;
-const OPTIMIZATION_SAMPLE_COUNT: usize = 12;
 const OPTIMIZATION_KEEP_COUNT: usize = 5;
+const OPTIMIZATION_STAGE_TWO_MIN_SURVIVORS: usize = 25;
+const OPTIMIZATION_STAGE_TWO_MAX_SURVIVORS: usize = 1000;
+const DEFAULT_TEST_WINDOW_MONTHS: usize = 3;
+const MIN_EXIT_REWARD_TO_RISK_RATIO: f64 = 0.75;
+const MAX_EXIT_REWARD_TO_RISK_RATIO: f64 = 5.0;
+const MIN_PROMOTION_STABILITY_SCORE: f64 = 55.0;
 
 #[derive(Clone, Debug)]
 struct RawStrategySummary {
@@ -51,7 +70,8 @@ struct ValidationStabilitySummary {
 
 #[derive(Clone, Debug)]
 struct EvaluatedCandidate {
-    config: FairValueGapConfig,
+    candidate_index: usize,
+    config: ReplayStrategyConfig,
     optimization_report: BacktestReport,
     optimization_raw_strategy: RawStrategySummary,
     training_objective_value: f64,
@@ -60,6 +80,9 @@ struct EvaluatedCandidate {
     validation_objective_value: f64,
     validation_score: f64,
     validation_stability: ValidationStabilitySummary,
+    test_report: BacktestReport,
+    test_raw_strategy: RawStrategySummary,
+    test_objective_value: f64,
     training_rank: usize,
 }
 
@@ -68,6 +91,67 @@ struct WalkForwardWindow {
     request: HistoricalDataRequest,
     bars: Vec<Bar>,
     window: OptimizationWindow,
+    start_index: usize,
+    end_index_exclusive: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrainingObjectiveSummary {
+    candidate_index: usize,
+    objective_value: f64,
+}
+
+#[derive(Clone, Debug)]
+struct GenerationSurvivor {
+    candidate_index: usize,
+    config: ReplayStrategyConfig,
+}
+
+#[derive(Clone, Debug)]
+enum EvolutionPhase {
+    Screening {
+        population: Vec<ReplayStrategyConfig>,
+        training_summaries: Vec<TrainingObjectiveSummary>,
+        next_index: usize,
+    },
+    Validation {
+        population: Vec<ReplayStrategyConfig>,
+        training_summaries: Vec<TrainingObjectiveSummary>,
+        survivors: Vec<GenerationSurvivor>,
+        evaluated: Vec<EvaluatedCandidate>,
+        next_index: usize,
+    },
+}
+
+#[derive(Debug)]
+struct EvolutionRuntime {
+    search_space: OptimizationSearchSpace,
+    simulation_settings: SimulationSettings,
+    optimization_window: WalkForwardWindow,
+    validation_window: WalkForwardWindow,
+    test_window: WalkForwardWindow,
+    validation_slices: Vec<WalkForwardWindow>,
+    generation: usize,
+    total_evaluations: usize,
+    survivor_budget: usize,
+    rng_seed: u64,
+    session_started_at: Instant,
+    generation_started_at: Instant,
+    incumbent: Option<OptimizationCandidate>,
+    elite_archive: Vec<OptimizationCandidate>,
+    convergence: Vec<OptimizationGenerationPoint>,
+    phase: EvolutionPhase,
+}
+
+struct EvolutionOptimizerController<'a> {
+    repository: &'a SqliteRepository,
+    request: HistoricalDataRequest,
+    bars: Vec<Bar>,
+    backtest_config: BacktestConfig,
+    snapshot: Option<OptimizationSessionSnapshot>,
+    initial_strategy_config: Option<ReplayStrategyConfig>,
+    initial_simulation_settings: Option<SimulationSettings>,
+    runtime: Option<EvolutionRuntime>,
 }
 
 pub fn run(command: Command, config: &AppConfig, repository: &SqliteRepository) -> Result<()> {
@@ -123,6 +207,111 @@ pub fn run(command: Command, config: &AppConfig, repository: &SqliteRepository) 
             config,
             repository,
         ),
+        Command::Paper { command } => run_paper_command(command, config, repository),
+    }
+}
+
+fn run_paper_command(
+    command: PaperCommand,
+    config: &AppConfig,
+    repository: &SqliteRepository,
+) -> Result<()> {
+    match command {
+        PaperCommand::Create { strategy_signature, provider } => {
+            let provider = provider
+                .map(paper_provider_from_cli)
+                .unwrap_or_else(|| config.default_paper_trading_provider());
+            let session = create_paper_trading_session_from_signature(
+                repository,
+                config,
+                &strategy_signature,
+                provider,
+                "cli_signature",
+            )?;
+            println!(
+                "paper session {} created: status={} provider={} strategy={} root={} timeframe={}",
+                session.id,
+                session.status,
+                session.provider,
+                session.strategy_name,
+                session.root,
+                session.timeframe
+            );
+            Ok(())
+        }
+        PaperCommand::List => {
+            let sessions = repository.load_recent_paper_trading_sessions(10)?;
+            if sessions.is_empty() {
+                println!("no paper sessions recorded");
+                return Ok(());
+            }
+
+            for session in sessions {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    session.id,
+                    session.status,
+                    session.provider,
+                    session.strategy_name,
+                    session.root,
+                    session.created_at
+                );
+            }
+            Ok(())
+        }
+        PaperCommand::Status { session_id } => {
+            let session = match session_id {
+                Some(session_id) => repository.load_paper_trading_session(session_id)?,
+                None => repository.load_recent_paper_trading_sessions(1)?.into_iter().next(),
+            };
+            let Some(session) = session else {
+                bail!("no paper session found");
+            };
+            let events = repository.load_paper_trading_session_events(session.id, 10)?;
+
+            println!("session_id={}", session.id);
+            println!("status={}", session.status);
+            println!("provider={}", session.provider);
+            println!("strategy_name={}", session.strategy_name);
+            println!("strategy_signature={}", session.strategy_signature);
+            println!("root={} timeframe={}", session.root, session.timeframe);
+            println!("market_data_source={}", session.market_data_source);
+            println!("created_at={}", session.created_at);
+            println!("updated_at={}", session.updated_at);
+            if let Some(started_at) = &session.started_at {
+                println!("started_at={started_at}");
+            }
+            if let Some(stopped_at) = &session.stopped_at {
+                println!("stopped_at={stopped_at}");
+            }
+            if let Some(latest_error) = &session.latest_error {
+                println!("latest_error={latest_error}");
+            }
+            if !events.is_empty() {
+                println!("recent_events:");
+                for event in events {
+                    println!("  [{}] {} {}", event.recorded_at, event.level, event.message);
+                }
+            }
+            Ok(())
+        }
+        PaperCommand::Stop { session_id } => {
+            let session = stop_paper_trading_session(repository, session_id)?;
+            println!(
+                "paper session {} updated: status={} stopped_at={}",
+                session.id,
+                session.status,
+                session.stopped_at.unwrap_or_else(|| "n/a".to_string())
+            );
+            Ok(())
+        }
+    }
+}
+
+fn paper_provider_from_cli(value: CliPaperProvider) -> PaperTradingProvider {
+    match value {
+        CliPaperProvider::Unspecified => PaperTradingProvider::Unspecified,
+        CliPaperProvider::Topstepx => PaperTradingProvider::TopstepX,
     }
 }
 
@@ -195,8 +384,8 @@ fn run_backtest(
     let backtest_config = backtest_config(config);
     let service = BacktestService::new(&backtest_config);
     let guard = StaticPropRuleGuard::new(backtest_config.risk_rules);
-    let strategy_config = config.fair_value_gap_config();
-    let mut strategy = FairValueGapStrategy::new(strategy_config);
+    let strategy_manifest = config.strategy_manifest();
+    let mut strategy = StrategyRegistry::default().create(&strategy_manifest)?;
     let report =
         service.run(&mut strategy, &source_adapter, request.clone(), &guard, &backtest_config)?;
 
@@ -213,7 +402,7 @@ fn run_backtest(
             strategy_name: strategy.name().to_string(),
             request: request.clone(),
             simulation_settings: backtest_config.simulation_settings,
-            strategy_settings_json: serialize_strategy_config(strategy_config)?,
+            strategy_settings_json: serialize_strategy_manifest(&strategy_manifest)?,
             run_kind: "backtest".to_string(),
             run_group: None,
             run_rank: None,
@@ -242,7 +431,7 @@ fn run_signal_replay(
     let guard = StaticPropRuleGuard::new(rules);
     let pipeline =
         SignalPipeline::new(QuarterlyRollPolicy::new(config.strategy.roll_days_before_expiry));
-    let mut strategy = FairValueGapStrategy::new(config.fair_value_gap_config());
+    let mut strategy = StrategyRegistry::default().create(&config.strategy_manifest())?;
     let mut sink = configured_alert_sink(config);
     let channels = configured_delivery_channels(config);
     let mut recent_bars = VecDeque::with_capacity(SIGNAL_CONTEXT_BARS);
@@ -331,6 +520,94 @@ fn configured_delivery_channels(config: &AppConfig) -> Vec<DeliveryChannel> {
     channels
 }
 
+fn create_paper_trading_session_from_signature(
+    repository: &SqliteRepository,
+    config: &AppConfig,
+    strategy_signature: &str,
+    provider: PaperTradingProvider,
+    creation_source: &str,
+) -> Result<tradebot_storage::StoredPaperTradingSession> {
+    let Some(entry) = repository.load_optimized_strategy_result_by_signature(strategy_signature)?
+    else {
+        bail!("no optimized strategy found for signature '{strategy_signature}'");
+    };
+
+    create_paper_trading_session_from_optimized_strategy(
+        repository,
+        config,
+        &entry,
+        provider,
+        creation_source,
+    )
+}
+
+fn create_paper_trading_session_from_optimized_strategy(
+    repository: &SqliteRepository,
+    config: &AppConfig,
+    entry: &StoredOptimizedStrategyResult,
+    provider: PaperTradingProvider,
+    creation_source: &str,
+) -> Result<tradebot_storage::StoredPaperTradingSession> {
+    // Store the exact optimized manifest/settings snapshot so future live execution does not need
+    // to rediscover or recompute the strategy that the operator selected.
+    let status = if provider == PaperTradingProvider::Unspecified {
+        PaperTradingSessionStatus::PendingConfiguration
+    } else {
+        PaperTradingSessionStatus::Configured
+    };
+    let session = repository.create_paper_trading_session(&PaperTradingSessionRecord {
+        status,
+        provider,
+        market_data_source: config.paper_trading_market_data_source().to_string(),
+        strategy_name: entry.strategy_name.clone(),
+        strategy_signature: entry.strategy_signature.clone(),
+        strategy_config_json: entry.strategy_config_json.clone(),
+        simulation_settings_json: entry.simulation_settings_json.clone(),
+        optimization_mode: entry.optimization_mode.clone(),
+        optimization_objective: entry.optimization_objective.clone(),
+        root: entry.root.clone(),
+        timeframe: entry.timeframe.clone(),
+        selected_recorded_at: entry.recorded_at.clone(),
+        selected_test_start_at: entry.test_start_at.clone(),
+        selected_test_end_at: entry.test_end_at.clone(),
+    })?;
+
+    let event_message = if status == PaperTradingSessionStatus::PendingConfiguration {
+        format!(
+            "Paper session created from {creation_source}; choose a broker provider before starting live execution."
+        )
+    } else {
+        format!("Paper session created from {creation_source} with provider {}.", provider.as_str())
+    };
+    repository.record_paper_trading_session_event(
+        session.id,
+        PaperTradingEventLevel::Info,
+        &event_message,
+    )?;
+
+    Ok(session)
+}
+
+fn stop_paper_trading_session(
+    repository: &SqliteRepository,
+    session_id: i64,
+) -> Result<tradebot_storage::StoredPaperTradingSession> {
+    let updated = repository.update_paper_trading_session_status(
+        session_id,
+        PaperTradingSessionStatus::Stopped,
+        None,
+    )?;
+    let Some(session) = updated else {
+        bail!("paper session {session_id} was not found");
+    };
+    repository.record_paper_trading_session_event(
+        session_id,
+        PaperTradingEventLevel::Info,
+        "Paper session marked as stopped by the operator.",
+    )?;
+    Ok(session)
+}
+
 fn run_tui_replay(
     root: ContractRoot,
     timeframe: Timeframe,
@@ -359,18 +636,29 @@ fn run_tui_replay(
         );
     }
 
-    let initial_strategy_config = config.fair_value_gap_config();
-    let initial_simulation_settings = config.replay_simulation_settings();
+    let default_strategy_config =
+        replay_strategy_config_from_manifest(&config.strategy_manifest())?;
+    let default_simulation_settings = config.replay_simulation_settings();
     let chart_timeframe = ChartTimeframe::from_source_timeframe(timeframe);
     let snapshot = repository.load_operator_snapshot()?;
     let replay_bars = bars.clone();
     let replay_request = request.clone();
-    let replay = build_fair_value_gap_replay(
+    let optimizer = EvolutionOptimizerController::new(
+        repository,
+        replay_bars.clone(),
+        replay_request.clone(),
+        replay_backtest_config(config, default_simulation_settings),
+    )?;
+    let initial_strategy_config =
+        optimizer.initial_strategy_config().unwrap_or(default_strategy_config);
+    let initial_simulation_settings =
+        optimizer.initial_simulation_settings().unwrap_or(default_simulation_settings);
+    let replay = build_manifest_replay(
         bars,
         request,
         replay_backtest_config(config, initial_simulation_settings),
         initial_strategy_config,
-    );
+    )?;
 
     run_replay_dashboard(
         replay,
@@ -382,25 +670,15 @@ fn run_tui_replay(
         |strategy_config, simulation_settings, window| {
             let (window_bars, window_request) =
                 replay_window_slice(&replay_bars, &replay_request, window);
-            build_fair_value_gap_replay(
+            build_manifest_replay(
                 window_bars,
                 window_request,
                 replay_backtest_config(config, *simulation_settings),
                 *strategy_config,
             )
+            .expect("built-in TUI strategy config should build a replay")
         },
-        |search_space, simulation_settings, progress| {
-            let replay_config = replay_backtest_config(config, *simulation_settings);
-            optimize_replay_candidates(
-                &replay_bars,
-                &replay_request,
-                &replay_config,
-                repository,
-                search_space,
-                simulation_settings,
-                progress,
-            )
-        },
+        optimizer,
         |base_config, candidate_config, window| {
             let (window_bars, window_request) =
                 replay_window_slice(&replay_bars, &replay_request, window);
@@ -414,6 +692,18 @@ fn run_tui_replay(
         },
         |run_name| load_run_trade_quality(repository, run_name),
         |run_name| export_run_trades_csv(repository, run_name),
+        || repository.load_top_optimized_strategy_results(3),
+        || repository.load_recent_paper_trading_sessions(10),
+        |entry| {
+            create_paper_trading_session_from_optimized_strategy(
+                repository,
+                config,
+                entry,
+                config.default_paper_trading_provider(),
+                "tui_leaderboard",
+            )
+        },
+        |session_id| stop_paper_trading_session(repository, session_id),
     )
 }
 
@@ -486,6 +776,32 @@ fn replay_backtest_config(
     }
 }
 
+fn with_simulation_settings(
+    backtest_config: &BacktestConfig,
+    simulation_settings: SimulationSettings,
+) -> BacktestConfig {
+    let mut configured = backtest_config.clone();
+    configured.simulation_settings = simulation_settings;
+    configured.risk_rules.max_contracts = simulation_settings.max_contracts.max(1);
+    configured.risk_rules.daily_loss_limit = simulation_settings.daily_loss_limit.max(0.0);
+    configured.risk_rules.flatten_deadline_utc = simulation_settings.flatten_deadline_utc;
+
+    if simulation_settings.execution_mode == ReplayExecutionMode::VisualStrategyOnly {
+        configured.risk_rules.enforce_account_guards = false;
+        configured.risk_rules.enforce_flatten_deadline = false;
+        configured.risk_rules.require_delivery_channel = false;
+        configured.channels.clear();
+    } else {
+        configured.risk_rules.enforce_account_guards = true;
+        configured.risk_rules.enforce_flatten_deadline = true;
+        configured.risk_rules.require_delivery_channel =
+            simulation_settings.require_delivery_channel;
+        configured.channels = configured_replay_channels(simulation_settings);
+    }
+
+    configured
+}
+
 fn configured_replay_channels(simulation_settings: SimulationSettings) -> Vec<DeliveryChannel> {
     if simulation_settings.execution_mode == ReplayExecutionMode::FullExecutionConstraints
         && simulation_settings.require_delivery_channel
@@ -496,252 +812,550 @@ fn configured_replay_channels(simulation_settings: SimulationSettings) -> Vec<De
     }
 }
 
-fn build_fair_value_gap_replay(
+fn build_manifest_replay(
     bars: Vec<Bar>,
     request: HistoricalDataRequest,
     backtest_config: BacktestConfig,
-    strategy_config: tradebot_strategy_sdk::FairValueGapConfig,
-) -> BacktestReplay<FairValueGapStrategy, StaticPropRuleGuard> {
+    strategy_config: ReplayStrategyConfig,
+) -> Result<BacktestReplay<Box<dyn Strategy>, StaticPropRuleGuard>> {
     let guard = StaticPropRuleGuard::new(backtest_config.risk_rules);
-    let strategy = FairValueGapStrategy::new(strategy_config);
+    let manifest = manifest_for_replay_strategy_config(strategy_config)?;
+    let strategy = StrategyRegistry::default().create(&manifest)?;
 
-    BacktestReplay::new(strategy, bars, request, guard, backtest_config)
+    Ok(BacktestReplay::new(strategy, bars, request, guard, backtest_config))
 }
 
-fn serialize_strategy_config(strategy_config: FairValueGapConfig) -> Result<String> {
-    serde_json::to_string(&strategy_config).map_err(Into::into)
+fn serialize_strategy_manifest(strategy_manifest: &StrategyManifest) -> Result<String> {
+    serde_json::to_string(strategy_manifest).map_err(Into::into)
 }
 
-fn optimize_replay_candidates(
-    bars: &[Bar],
-    request: &HistoricalDataRequest,
-    backtest_config: &BacktestConfig,
-    repository: &SqliteRepository,
-    search_space: &OptimizationSearchSpace,
-    simulation_settings: &SimulationSettings,
-    progress: &mut dyn FnMut(OptimizationProgress),
-) -> Result<OptimizationOutcome> {
-    let (optimization_window, validation_window) =
-        walk_forward_windows(bars, request, search_space.walk_forward_training_percent)?;
-    let candidate_configs = optimization_candidates(*search_space, OPTIMIZATION_SAMPLE_COUNT);
-    let total_candidates = candidate_configs.len();
-    progress(OptimizationProgress {
-        completed_candidates: 0,
-        total_candidates,
-        status: format!("Preparing {} candidates on the training window.", total_candidates),
-    });
-    let validation_slices =
-        split_walk_forward_window(&validation_window, search_space.validation_slice_count);
-    let mut evaluated = evaluate_candidates_concurrently(
-        candidate_configs,
-        &optimization_window,
-        &validation_window,
-        &validation_slices,
-        backtest_config,
-        search_space,
-        simulation_settings,
-        progress,
-    )?;
+fn strategy_manifest_for_config(strategy_config: ReplayStrategyConfig) -> Result<StrategyManifest> {
+    manifest_for_replay_strategy_config(strategy_config)
+}
 
-    let mut training_order = (0..evaluated.len()).collect::<Vec<_>>();
-    training_order.sort_by(|left, right| {
-        evaluated[*right]
-            .training_objective_value
-            .total_cmp(&evaluated[*left].training_objective_value)
-    });
-    for (rank, index) in training_order.into_iter().enumerate() {
-        evaluated[index].training_rank = rank + 1;
+impl<'a> EvolutionOptimizerController<'a> {
+    fn new(
+        repository: &'a SqliteRepository,
+        bars: Vec<Bar>,
+        request: HistoricalDataRequest,
+        backtest_config: BacktestConfig,
+    ) -> Result<Self> {
+        let snapshot = repository
+            .load_optimizer_state_json()?
+            .map(|payload| serde_json::from_str::<OptimizationSessionSnapshot>(&payload))
+            .transpose()?
+            .and_then(|mut snapshot| {
+                if !snapshot_matches_current_request(&request, &snapshot)
+                    || !snapshot_matches_current_split_policy(&bars, &request, &snapshot)
+                {
+                    return None;
+                }
+                hydrate_snapshot_window_indices(&bars, &mut snapshot);
+                if snapshot.status == OptimizationSessionStatus::Running {
+                    snapshot.status = OptimizationSessionStatus::Paused;
+                    snapshot.latest_status = "Recovered the previous optimizer checkpoint in a paused state. Press s to resume.".to_string();
+                }
+                Some(snapshot)
+            });
+        let initial_strategy_config = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.incumbent.as_ref().map(|candidate| candidate.config));
+        let initial_simulation_settings =
+            snapshot.as_ref().map(|snapshot| snapshot.simulation_settings);
+
+        Ok(Self {
+            repository,
+            request,
+            bars,
+            backtest_config,
+            snapshot,
+            initial_strategy_config,
+            initial_simulation_settings,
+            runtime: None,
+        })
     }
 
-    evaluated.sort_by(|left, right| right.validation_score.total_cmp(&left.validation_score));
+    fn initial_strategy_config(&self) -> Option<ReplayStrategyConfig> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.incumbent.as_ref().map(|candidate| candidate.config))
+            .or(self.initial_strategy_config)
+    }
 
-    let run_group = format!("optimization-{}", Utc::now().format("%Y%m%d%H%M%S"));
-    let mut saved_runs = Vec::new();
-    let mut candidates = Vec::new();
+    fn initial_simulation_settings(&self) -> Option<SimulationSettings> {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.simulation_settings)
+            .or(self.initial_simulation_settings)
+    }
 
-    for (index, evaluation) in evaluated.into_iter().take(OPTIMIZATION_KEEP_COUNT).enumerate() {
-        let EvaluatedCandidate {
-            config,
-            optimization_report,
-            optimization_raw_strategy,
-            training_objective_value,
-            validation_report,
-            validation_raw_strategy,
-            validation_objective_value,
-            validation_score,
-            validation_stability,
-            training_rank,
-        } = evaluation;
-        let rank = index + 1;
-        let training_run_name = format!(
-            "{}-{}-{}-rank-{}",
-            run_group,
-            optimization_window.request.root.as_str().to_lowercase(),
-            optimization_window.request.start.format("%Y%m%d%H%M"),
-            rank
+    fn persist_snapshot(&self) -> Result<()> {
+        if let Some(snapshot) = &self.snapshot {
+            self.repository.save_optimizer_state_json(&serde_json::to_string(snapshot)?)?;
+        }
+        Ok(())
+    }
+
+    fn reuse_archive_for(
+        &self,
+        search_space: OptimizationSearchSpace,
+        simulation_settings: SimulationSettings,
+    ) -> Option<&OptimizationSessionSnapshot> {
+        self.snapshot.as_ref().filter(|snapshot| {
+            snapshot.search_space.strategy_config.strategy_name()
+                == search_space.strategy_config.strategy_name()
+                && snapshot.simulation_settings == simulation_settings
+                && snapshot.search_space == search_space
+                && snapshot.root == self.request.root.as_str()
+                && snapshot.timeframe == self.request.timeframe.label()
+                && snapshot.request_start == self.request.start
+                && snapshot.request_end == self.request.end
+        })
+    }
+
+    fn runtime_matches_request(
+        &self,
+        search_space: OptimizationSearchSpace,
+        simulation_settings: SimulationSettings,
+    ) -> bool {
+        self.runtime.as_ref().is_some_and(|runtime| {
+            runtime.search_space == search_space
+                && runtime.simulation_settings == simulation_settings
+        })
+    }
+
+    fn seed_candidates_for_search(
+        &self,
+        search_space: OptimizationSearchSpace,
+    ) -> Vec<ReplayStrategyConfig> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        if snapshot.search_space.strategy_config.strategy_name()
+            != search_space.strategy_config.strategy_name()
+        {
+            return Vec::new();
+        }
+
+        let mut seeds = Vec::new();
+        if let Some(incumbent) = &snapshot.incumbent {
+            seeds.push(incumbent.config);
+        }
+        seeds.extend(snapshot.elite_candidates.iter().map(|candidate| candidate.config));
+        seeds
+    }
+
+    fn build_runtime(
+        &self,
+        search_space: OptimizationSearchSpace,
+        simulation_settings: SimulationSettings,
+        continue_snapshot: Option<&OptimizationSessionSnapshot>,
+    ) -> Result<EvolutionRuntime> {
+        let (optimization_window, validation_window, test_window) = walk_forward_windows(
+            &self.bars,
+            &self.request,
+            search_space.walk_forward_training_percent,
+        )?;
+        let validation_slices =
+            split_walk_forward_window(&validation_window, search_space.validation_slice_count);
+        let generation_budget = search_space.candidate_budget.count();
+        let survivor_budget = optimization_stage_two_survivor_count(generation_budget);
+        let seed_candidates = self.seed_candidates_for_search(search_space);
+        let mut rng_seed = optimization_seed(&search_space);
+        fold_usize(&mut rng_seed, generation_budget);
+        let population = build_generation_population(
+            search_space,
+            generation_budget,
+            &mut rng_seed,
+            &seed_candidates,
         );
-        let validation_run_name = format!("{training_run_name}-validation");
-        let optimization_summary = repository.record_backtest_run(
-            &training_run_name,
-            &optimization_report,
-            &BacktestRunMetadata {
-                strategy_name: FairValueGapStrategy::new(config).name().to_string(),
-                request: optimization_window.request.clone(),
-                simulation_settings: *simulation_settings,
-                strategy_settings_json: serialize_strategy_config(config)?,
-                run_kind: "optimization_candidate".to_string(),
-                run_group: Some(run_group.clone()),
-                run_rank: Some(rank),
-            },
-        )?;
-        let validation_summary = repository.record_backtest_run(
-            &validation_run_name,
-            &validation_report,
-            &BacktestRunMetadata {
-                strategy_name: FairValueGapStrategy::new(config).name().to_string(),
-                request: validation_window.request.clone(),
-                simulation_settings: *simulation_settings,
-                strategy_settings_json: serialize_strategy_config(config)?,
-                run_kind: "optimization_validation".to_string(),
-                run_group: Some(run_group.clone()),
-                run_rank: Some(rank),
-            },
-        )?;
 
-        candidates.push(OptimizationCandidate {
-            training_rank,
-            config,
-            score: training_objective_value,
-            validation_score,
-            objective_value: training_objective_value,
-            validation_objective_value,
-            realized_pnl: optimization_report.metrics.realized_pnl,
-            gross_realized_pnl: optimization_report.metrics.gross_realized_pnl,
-            commissions_paid: optimization_report.metrics.commissions_paid,
-            max_drawdown: optimization_report.metrics.max_drawdown,
-            closed_trades: optimization_report.metrics.closed_trades,
-            generated_signals: optimization_report.metrics.generated_signals,
-            blocked_signals: optimization_report.metrics.blocked_signals,
-            win_rate: optimization_report.metrics.trade_quality.win_rate,
-            payoff_ratio: optimization_report.metrics.trade_quality.payoff_ratio,
-            profit_factor: optimization_report.metrics.trade_quality.profit_factor,
-            expectancy: optimization_report.metrics.trade_quality.expectancy,
-            average_trade_net_pnl: average_trade_net_pnl(&optimization_report),
-            saved_run_name: training_run_name,
-            validation_run_name,
-            dominant_blocker: dominant_block_reason(&optimization_report),
-            raw_signal_count: optimization_raw_strategy.raw_signal_count,
-            validation_raw_signal_count: validation_raw_strategy.raw_signal_count,
-            recent_signals: optimization_raw_strategy.recent_signals,
-            validation_recent_signals: validation_raw_strategy.recent_signals,
-            trade_preview: recent_trade_preview(&optimization_report),
-            validation_trade_preview: recent_trade_preview(&validation_report),
-            validation_realized_pnl: validation_report.metrics.realized_pnl,
-            validation_gross_realized_pnl: validation_report.metrics.gross_realized_pnl,
-            validation_commissions_paid: validation_report.metrics.commissions_paid,
-            validation_max_drawdown: validation_report.metrics.max_drawdown,
-            validation_closed_trades: validation_report.metrics.closed_trades,
-            validation_generated_signals: validation_report.metrics.generated_signals,
-            validation_blocked_signals: validation_report.metrics.blocked_signals,
-            validation_win_rate: validation_report.metrics.trade_quality.win_rate,
-            validation_payoff_ratio: validation_report.metrics.trade_quality.payoff_ratio,
-            validation_profit_factor: validation_report.metrics.trade_quality.profit_factor,
-            validation_expectancy: validation_report.metrics.trade_quality.expectancy,
-            validation_average_trade_net_pnl: average_trade_net_pnl(&validation_report),
-            validation_dominant_blocker: dominant_block_reason(&validation_report),
-            validation_slice_count: validation_stability.slice_count,
-            validation_supporting_slices: validation_stability.supporting_slices,
-            validation_weak_slices: validation_stability.weak_slices,
-            validation_stability_score: validation_stability.stability_score,
-            validation_best_slice_value: validation_stability.best_slice_value,
-            validation_worst_slice_value: validation_stability.worst_slice_value,
-            min_validation_closed_trades: search_space.min_validation_closed_trades,
-            validation_trade_floor_met: validation_report.metrics.closed_trades
-                >= search_space.min_validation_closed_trades,
-        });
-        saved_runs.push(optimization_summary);
-        saved_runs.push(validation_summary);
+        Ok(EvolutionRuntime {
+            search_space,
+            simulation_settings,
+            optimization_window,
+            validation_window,
+            test_window,
+            validation_slices,
+            generation: continue_snapshot
+                .map_or(1, |snapshot| snapshot.generation.saturating_add(1)),
+            total_evaluations: continue_snapshot.map_or(0, |snapshot| snapshot.total_evaluations),
+            survivor_budget,
+            rng_seed,
+            session_started_at: Instant::now(),
+            generation_started_at: Instant::now(),
+            incumbent: continue_snapshot.and_then(|snapshot| snapshot.incumbent.clone()),
+            elite_archive: continue_snapshot
+                .map(|snapshot| snapshot.elite_candidates.clone())
+                .unwrap_or_default(),
+            convergence: continue_snapshot
+                .map(|snapshot| snapshot.convergence.clone())
+                .unwrap_or_default(),
+            phase: EvolutionPhase::Screening {
+                population,
+                training_summaries: Vec::with_capacity(generation_budget),
+                next_index: 0,
+            },
+        })
     }
 
-    Ok(OptimizationOutcome {
-        mode: search_space.mode,
-        objective: search_space.objective,
-        optimization_window: optimization_window.window,
-        validation_window: validation_window.window,
-        candidates,
-        saved_runs,
-    })
+    fn refresh_snapshot(
+        &mut self,
+        status: OptimizationSessionStatus,
+        current_phase: impl Into<String>,
+        latest_status: impl Into<String>,
+        generation_progress: usize,
+    ) -> Result<OptimizationSessionSnapshot> {
+        let runtime =
+            self.runtime.as_ref().expect("runtime should exist while refreshing snapshot");
+        let elapsed = runtime.session_started_at.elapsed().as_secs_f64();
+        let evaluations_per_second =
+            if elapsed <= f64::EPSILON { 0.0 } else { runtime.total_evaluations as f64 / elapsed };
+        let snapshot = OptimizationSessionSnapshot {
+            status,
+            root: self.request.root.as_str().to_string(),
+            timeframe: self.request.timeframe.label().to_string(),
+            request_start: self.request.start,
+            request_end: self.request.end,
+            search_space: runtime.search_space,
+            simulation_settings: runtime.simulation_settings,
+            optimization_window: runtime.optimization_window.window.clone(),
+            validation_window: runtime.validation_window.window.clone(),
+            test_window: runtime.test_window.window.clone(),
+            generation: runtime.generation,
+            generation_budget: runtime.search_space.candidate_budget.count(),
+            generation_progress,
+            total_evaluations: runtime.total_evaluations,
+            evaluations_per_second,
+            survivor_budget: runtime.survivor_budget,
+            current_phase: current_phase.into(),
+            latest_status: latest_status.into(),
+            incumbent: runtime.incumbent.clone(),
+            elite_candidates: runtime.elite_archive.clone(),
+            convergence: runtime.convergence.clone(),
+        };
+        self.snapshot = Some(snapshot.clone());
+        self.persist_snapshot()?;
+        Ok(snapshot)
+    }
 }
 
-fn evaluate_candidates_concurrently(
-    candidate_configs: Vec<FairValueGapConfig>,
+impl ReplayOptimizer for EvolutionOptimizerController<'_> {
+    fn snapshot(&self) -> Option<OptimizationSessionSnapshot> {
+        self.snapshot.clone()
+    }
+
+    fn start_or_resume(
+        &mut self,
+        search_space: OptimizationSearchSpace,
+        simulation_settings: SimulationSettings,
+    ) -> Result<OptimizationSessionSnapshot> {
+        validate_trade_management_search_space(&search_space)?;
+
+        let restarting_with_new_settings = self.runtime.is_some()
+            && !self.runtime_matches_request(search_space, simulation_settings);
+
+        if self.runtime.is_none() || restarting_with_new_settings {
+            let reusable = self.reuse_archive_for(search_space, simulation_settings).cloned();
+            self.runtime =
+                Some(self.build_runtime(search_space, simulation_settings, reusable.as_ref())?);
+        }
+
+        let latest_status = if restarting_with_new_settings {
+            format!(
+                "Started a fresh search with the current settings. Screening {} candidates on the training window.",
+                search_space.candidate_budget.count()
+            )
+        } else {
+            format!(
+                "Generation {} started. Screening {} candidates on the training window.",
+                self.runtime.as_ref().map(|runtime| runtime.generation).unwrap_or(0),
+                search_space.candidate_budget.count()
+            )
+        };
+
+        self.refresh_snapshot(
+            OptimizationSessionStatus::Running,
+            "generation_screen",
+            latest_status,
+            0,
+        )
+    }
+
+    fn pause(&mut self) -> Result<OptimizationSessionSnapshot> {
+        if self.runtime.is_none() && self.snapshot.is_some() {
+            let mut snapshot = self.snapshot.clone().expect("checked above");
+            snapshot.status = OptimizationSessionStatus::Paused;
+            snapshot.latest_status =
+                "Optimizer paused. Replay the incumbent or press s to resume.".to_string();
+            self.snapshot = Some(snapshot.clone());
+            self.persist_snapshot()?;
+            return Ok(snapshot);
+        }
+
+        let (phase, generation_progress) = match self.runtime.as_ref().map(|runtime| &runtime.phase)
+        {
+            Some(EvolutionPhase::Screening { next_index, .. }) => {
+                ("generation_screen", *next_index)
+            }
+            Some(EvolutionPhase::Validation { next_index, survivors, .. }) => (
+                "generation_validation",
+                self.runtime.as_ref().map_or(0, |runtime| {
+                    runtime.search_space.candidate_budget.count()
+                        + (*next_index).min(survivors.len())
+                }),
+            ),
+            None => ("idle", 0),
+        };
+
+        self.refresh_snapshot(
+            OptimizationSessionStatus::Paused,
+            phase,
+            "Optimizer paused. Replay the incumbent or press s to resume.".to_string(),
+            generation_progress,
+        )
+    }
+
+    fn step(&mut self) -> Result<Option<OptimizationSessionSnapshot>> {
+        if self.runtime.is_none() {
+            return Ok(None);
+        }
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Ok(None);
+        };
+        if snapshot.status != OptimizationSessionStatus::Running {
+            return Ok(None);
+        }
+
+        let mut leaderboard_records = None;
+        let (phase_label, latest_status, generation_progress, next_phase) = {
+            let runtime = self.runtime.as_mut().expect("checked above");
+            match &mut runtime.phase {
+                EvolutionPhase::Screening { population, training_summaries, next_index } => {
+                    if *next_index < population.len() {
+                        let candidate_index = *next_index;
+                        let config = population[candidate_index];
+                        let summary = evaluate_training_objective(
+                            candidate_index,
+                            config,
+                            &runtime.optimization_window,
+                            &self.backtest_config,
+                            &runtime.search_space,
+                            &runtime.simulation_settings,
+                        )?;
+                        training_summaries.push(summary);
+                        *next_index += 1;
+                        runtime.total_evaluations += 1;
+                        (
+                            "generation_screen".to_string(),
+                            format!(
+                                "Generation {} screening {}/{} training candidates.",
+                                runtime.generation,
+                                *next_index,
+                                population.len()
+                            ),
+                            *next_index,
+                            None,
+                        )
+                    } else {
+                        let survivors =
+                            top_training_survivors(training_summaries, runtime.survivor_budget)
+                                .into_iter()
+                                .map(|summary| GenerationSurvivor {
+                                    candidate_index: summary.candidate_index,
+                                    config: population[summary.candidate_index],
+                                })
+                                .collect::<Vec<_>>();
+                        (
+                            "generation_validation".to_string(),
+                            format!(
+                                "Generation {} validating the top {} survivors on validation/test windows.",
+                                runtime.generation,
+                                runtime.survivor_budget.min(population.len())
+                            ),
+                            runtime.search_space.candidate_budget.count(),
+                            Some(EvolutionPhase::Validation {
+                                population: population.clone(),
+                                training_summaries: training_summaries.clone(),
+                                survivors,
+                                evaluated: Vec::new(),
+                                next_index: 0,
+                            }),
+                        )
+                    }
+                }
+                EvolutionPhase::Validation {
+                    population: _population,
+                    training_summaries,
+                    survivors,
+                    evaluated,
+                    next_index,
+                } => {
+                    if *next_index < survivors.len() {
+                        let survivor = survivors[*next_index].clone();
+                        let mut candidate = evaluate_candidate(
+                            survivor.candidate_index,
+                            survivor.config,
+                            &runtime.optimization_window,
+                            &runtime.validation_window,
+                            &runtime.test_window,
+                            &runtime.validation_slices,
+                            &self.backtest_config,
+                            &runtime.search_space,
+                            &runtime.simulation_settings,
+                        )?;
+                        candidate.training_rank = training_rank_for_candidate(
+                            training_summaries,
+                            candidate.candidate_index,
+                        );
+                        evaluated.push(candidate.clone());
+                        runtime.total_evaluations += 1;
+                        *next_index += 1;
+
+                        let candidate_view =
+                            optimization_candidate_record(candidate, &runtime.search_space);
+                        merge_candidate_into_archive(
+                            &mut runtime.elite_archive,
+                            candidate_view,
+                            runtime.search_space.mode,
+                        );
+                        runtime.incumbent = runtime.elite_archive.first().cloned();
+
+                        (
+                            "generation_validation".to_string(),
+                            format!(
+                                "Generation {} fully evaluated {}/{} survivors.",
+                                runtime.generation,
+                                *next_index,
+                                survivors.len()
+                            ),
+                            runtime.search_space.candidate_budget.count() + *next_index,
+                            None,
+                        )
+                    } else {
+                        evaluated.sort_by(compare_validation_candidates);
+                        let best_score = evaluated
+                            .first()
+                            .map(|candidate| candidate.validation_score)
+                            .unwrap_or(0.0);
+                        let incumbent_score = runtime
+                            .elite_archive
+                            .first()
+                            .map(|candidate| candidate.validation_score)
+                            .unwrap_or(best_score);
+                        let median_score = if evaluated.is_empty() {
+                            0.0
+                        } else {
+                            evaluated[evaluated.len() / 2].validation_score
+                        };
+                        let best_objective = evaluated
+                            .first()
+                            .map(|candidate| candidate.validation_objective_value)
+                            .unwrap_or(0.0);
+                        runtime.convergence.push(OptimizationGenerationPoint {
+                            generation: runtime.generation,
+                            best_validation_score: best_score,
+                            median_validation_score: median_score,
+                            best_validation_objective: best_objective,
+                            incumbent_validation_score: incumbent_score,
+                        });
+                        // Snapshot the archive rows while we still have generation context,
+                        // then write them after the mutable runtime borrow ends.
+                        leaderboard_records = Some(optimized_strategy_result_records(runtime)?);
+
+                        let seed_candidates = runtime
+                            .elite_archive
+                            .iter()
+                            .map(|candidate| candidate.config)
+                            .collect::<Vec<_>>();
+                        runtime.generation = runtime.generation.saturating_add(1);
+                        runtime.generation_started_at = Instant::now();
+                        let population = build_generation_population(
+                            runtime.search_space,
+                            runtime.search_space.candidate_budget.count(),
+                            &mut runtime.rng_seed,
+                            &seed_candidates,
+                        );
+                        (
+                            "generation_screen".to_string(),
+                            format!(
+                                "Generation {} ready. The incumbent archive has {} candidates.",
+                                runtime.generation,
+                                runtime.elite_archive.len()
+                            ),
+                            0,
+                            Some(EvolutionPhase::Screening {
+                                population,
+                                training_summaries: Vec::with_capacity(
+                                    runtime.search_space.candidate_budget.count(),
+                                ),
+                                next_index: 0,
+                            }),
+                        )
+                    }
+                }
+            }
+        };
+
+        if let Some(records) = leaderboard_records {
+            persist_strategy_leaderboard_entries(self.repository, &records)?;
+        }
+
+        if let Some(next_phase) = next_phase {
+            self.runtime.as_mut().expect("checked above").phase = next_phase;
+        }
+
+        let snapshot = self.refresh_snapshot(
+            OptimizationSessionStatus::Running,
+            phase_label,
+            latest_status,
+            generation_progress,
+        )?;
+        Ok(Some(snapshot))
+    }
+}
+
+fn evaluate_training_objective(
+    candidate_index: usize,
+    config: ReplayStrategyConfig,
     optimization_window: &WalkForwardWindow,
-    validation_window: &WalkForwardWindow,
-    validation_slices: &[WalkForwardWindow],
     backtest_config: &BacktestConfig,
     search_space: &OptimizationSearchSpace,
     simulation_settings: &SimulationSettings,
-    progress: &mut dyn FnMut(OptimizationProgress),
-) -> Result<Vec<EvaluatedCandidate>> {
-    let total_candidates = candidate_configs.len();
-    let (sender, receiver) = mpsc::channel();
-    let mut handles = Vec::with_capacity(total_candidates);
+) -> Result<TrainingObjectiveSummary> {
+    let optimization_raw_strategy = collect_raw_strategy_signals(
+        &optimization_window.bars,
+        backtest_config.roll_days_before_expiry,
+        simulation_settings.max_contracts.max(1),
+        simulation_settings.daily_loss_limit.max(0.0),
+        config,
+    );
 
-    for (index, config) in candidate_configs.into_iter().enumerate() {
-        let sender = sender.clone();
-        let optimization_window = optimization_window.clone();
-        let validation_window = validation_window.clone();
-        let validation_slices = validation_slices.to_vec();
-        let backtest_config = backtest_config.clone();
-        let search_space = *search_space;
-        let simulation_settings = *simulation_settings;
+    let objective_value = if search_space.mode == OptimizationMode::StrategyOnly {
+        optimization_raw_strategy.raw_signal_count as f64
+    } else {
+        let candidate_backtest_config =
+            with_simulation_settings(backtest_config, *simulation_settings);
+        let mut optimization_replay = build_manifest_replay(
+            optimization_window.bars.clone(),
+            optimization_window.request.clone(),
+            candidate_backtest_config,
+            config,
+        )?;
+        while optimization_replay.step()? {}
+        let optimization_report = optimization_replay.report();
+        optimization_score(search_space, &optimization_report, &optimization_raw_strategy)
+    };
 
-        handles.push(thread::spawn(move || {
-            let result = evaluate_candidate(
-                config,
-                &optimization_window,
-                &validation_window,
-                &validation_slices,
-                &backtest_config,
-                &search_space,
-                &simulation_settings,
-            );
-            let _ = sender.send((index, result));
-        }));
-    }
-    drop(sender);
-
-    let mut finished = 0usize;
-    let mut ordered_results = vec![None; total_candidates];
-    while finished < total_candidates {
-        let (index, result) =
-            receiver.recv().map_err(|error| anyhow::anyhow!("optimizer worker failed: {error}"))?;
-        finished += 1;
-        progress(OptimizationProgress {
-            completed_candidates: finished,
-            total_candidates,
-            status: format!(
-                "Completed candidate {}/{}. Ranking will start after all workers finish.",
-                finished, total_candidates
-            ),
-        });
-        ordered_results[index] = Some(result?);
-    }
-
-    for handle in handles {
-        handle.join().map_err(|_| anyhow::anyhow!("optimizer worker thread panicked"))?;
-    }
-
-    ordered_results
-        .into_iter()
-        .map(|entry| entry.ok_or_else(|| anyhow::anyhow!("missing optimizer result")))
-        .collect()
+    Ok(TrainingObjectiveSummary { candidate_index, objective_value })
 }
 
 fn evaluate_candidate(
-    config: FairValueGapConfig,
+    candidate_index: usize,
+    config: ReplayStrategyConfig,
     optimization_window: &WalkForwardWindow,
     validation_window: &WalkForwardWindow,
+    test_window: &WalkForwardWindow,
     validation_slices: &[WalkForwardWindow],
     backtest_config: &BacktestConfig,
     search_space: &OptimizationSearchSpace,
@@ -750,39 +1364,38 @@ fn evaluate_candidate(
     let optimization_raw_strategy = collect_raw_strategy_signals(
         &optimization_window.bars,
         backtest_config.roll_days_before_expiry,
-        backtest_config.risk_rules.max_contracts,
-        backtest_config.risk_rules.daily_loss_limit,
+        simulation_settings.max_contracts.max(1),
+        simulation_settings.daily_loss_limit.max(0.0),
         config,
     );
     let validation_raw_strategy = collect_raw_strategy_signals(
         &validation_window.bars,
         backtest_config.roll_days_before_expiry,
-        backtest_config.risk_rules.max_contracts,
-        backtest_config.risk_rules.daily_loss_limit,
+        simulation_settings.max_contracts.max(1),
+        simulation_settings.daily_loss_limit.max(0.0),
         config,
     );
 
-    let mut candidate_backtest_config = backtest_config.clone();
-    candidate_backtest_config.simulation_settings = *simulation_settings;
-    let mut optimization_replay = build_fair_value_gap_replay(
+    let candidate_backtest_config = with_simulation_settings(backtest_config, *simulation_settings);
+    let mut optimization_replay = build_manifest_replay(
         optimization_window.bars.clone(),
         optimization_window.request.clone(),
         candidate_backtest_config,
         config,
-    );
+    )?;
     while optimization_replay.step()? {}
     let optimization_report = optimization_replay.report();
     let training_objective_value =
         optimization_score(search_space, &optimization_report, &optimization_raw_strategy);
 
-    let mut validation_backtest_config = backtest_config.clone();
-    validation_backtest_config.simulation_settings = *simulation_settings;
-    let mut validation_replay = build_fair_value_gap_replay(
+    let validation_backtest_config =
+        with_simulation_settings(backtest_config, *simulation_settings);
+    let mut validation_replay = build_manifest_replay(
         validation_window.bars.clone(),
         validation_window.request.clone(),
         validation_backtest_config,
         config,
-    );
+    )?;
     while validation_replay.step()? {}
     let validation_report = validation_replay.report();
     let validation_objective_value =
@@ -801,7 +1414,26 @@ fn evaluate_candidate(
         &validation_stability,
     );
 
+    let test_backtest_config = with_simulation_settings(backtest_config, *simulation_settings);
+    let mut test_replay = build_manifest_replay(
+        test_window.bars.clone(),
+        test_window.request.clone(),
+        test_backtest_config,
+        config,
+    )?;
+    while test_replay.step()? {}
+    let test_report = test_replay.report();
+    let test_raw_strategy = collect_raw_strategy_signals(
+        &test_window.bars,
+        backtest_config.roll_days_before_expiry,
+        simulation_settings.max_contracts.max(1),
+        simulation_settings.daily_loss_limit.max(0.0),
+        config,
+    );
+    let test_objective_value = optimization_score(search_space, &test_report, &test_raw_strategy);
+
     Ok(EvaluatedCandidate {
+        candidate_index,
         config,
         optimization_report,
         optimization_raw_strategy,
@@ -811,85 +1443,408 @@ fn evaluate_candidate(
         validation_objective_value,
         validation_score,
         validation_stability,
+        test_report,
+        test_raw_strategy,
+        test_objective_value,
         training_rank: 0,
     })
 }
 
-fn optimization_candidates(
-    search_space: OptimizationSearchSpace,
-    sample_count: usize,
-) -> Vec<FairValueGapConfig> {
-    let mut candidates = vec![search_space.initial_guess_config()];
-    let mut seed = optimization_seed(&search_space);
+fn compare_validation_candidates(
+    left: &EvaluatedCandidate,
+    right: &EvaluatedCandidate,
+) -> Ordering {
+    right
+        .validation_score
+        .total_cmp(&left.validation_score)
+        .then_with(|| left.candidate_index.cmp(&right.candidate_index))
+}
 
-    while candidates.len() < sample_count.max(1) {
-        candidates.push(FairValueGapConfig {
-            entry_model: search_space.entry_model,
-            min_gap_points: random_f64_inclusive(&mut seed, search_space.min_gap_points),
-            min_displacement_points: random_f64_inclusive(
-                &mut seed,
-                search_space.min_displacement_points,
-            ),
-            max_gap_age_bars: random_usize_inclusive(&mut seed, search_space.max_gap_age_bars),
-            entry_level_ratio: random_f64_inclusive(&mut seed, search_space.entry_level_ratio)
-                .clamp(0.0, 1.0),
-            setup_timeframe_minutes: search_space.setup_timeframe_minutes,
-            confirmation_timeframe_minutes: search_space.confirmation_timeframe_minutes,
-            entry_window_start_et: search_space.entry_window_start_et,
-            entry_window_end_et: search_space.entry_window_end_et,
-        });
+fn top_training_survivors(
+    training_summaries: &[TrainingObjectiveSummary],
+    survivor_count: usize,
+) -> Vec<TrainingObjectiveSummary> {
+    let mut sorted = training_summaries.to_vec();
+    sorted.sort_by(|left, right| {
+        right
+            .objective_value
+            .total_cmp(&left.objective_value)
+            .then_with(|| left.candidate_index.cmp(&right.candidate_index))
+    });
+    sorted.truncate(survivor_count.min(sorted.len()));
+    sorted
+}
+
+fn optimization_stage_two_survivor_count(total_candidates: usize) -> usize {
+    if total_candidates <= OPTIMIZATION_KEEP_COUNT {
+        return total_candidates;
     }
 
-    candidates
+    integer_sqrt(total_candidates)
+        .clamp(OPTIMIZATION_STAGE_TWO_MIN_SURVIVORS, OPTIMIZATION_STAGE_TWO_MAX_SURVIVORS)
+        .min(total_candidates)
+}
+
+fn integer_sqrt(value: usize) -> usize {
+    (value as f64).sqrt().floor() as usize
+}
+
+fn training_rank_for_candidate(
+    training_objectives: &[TrainingObjectiveSummary],
+    candidate_index: usize,
+) -> usize {
+    let Some(candidate_summary) =
+        training_objectives.iter().find(|summary| summary.candidate_index == candidate_index)
+    else {
+        return 0;
+    };
+
+    1 + training_objectives
+        .iter()
+        .filter(|summary| {
+            summary.objective_value.total_cmp(&candidate_summary.objective_value)
+                == Ordering::Greater
+                || (summary.objective_value.total_cmp(&candidate_summary.objective_value)
+                    == Ordering::Equal
+                    && summary.candidate_index < candidate_index)
+        })
+        .count()
+}
+
+fn random_candidate_config(
+    search_space: OptimizationSearchSpace,
+    seed: &mut u64,
+) -> ReplayStrategyConfig {
+    optimizer_strategy::random_candidate_config(search_space, seed)
+}
+
+fn build_generation_population(
+    search_space: OptimizationSearchSpace,
+    generation_budget: usize,
+    seed: &mut u64,
+    seed_candidates: &[ReplayStrategyConfig],
+) -> Vec<ReplayStrategyConfig> {
+    let target_len = generation_budget.max(1);
+    let mut population = Vec::with_capacity(target_len);
+    let mut seen = BTreeSet::new();
+    let normalized_seed_candidates = seed_candidates
+        .iter()
+        .copied()
+        .map(|candidate| normalize_candidate_to_search_space(search_space, candidate))
+        .collect::<Vec<_>>();
+
+    for candidate in std::iter::once(search_space.initial_guess_config())
+        .chain(normalized_seed_candidates.iter().copied())
+    {
+        if remember_candidate(&mut seen, candidate) {
+            population.push(candidate);
+        }
+        if population.len() >= target_len {
+            return population;
+        }
+    }
+
+    while population.len() < target_len {
+        let candidate = if normalized_seed_candidates.is_empty() {
+            normalize_candidate_to_search_space(
+                search_space,
+                random_candidate_config(search_space, seed),
+            )
+        } else {
+            *seed = next_random(*seed);
+            match (*seed as usize) % 10 {
+                0 | 1 => normalize_candidate_to_search_space(
+                    search_space,
+                    random_candidate_config(search_space, seed),
+                ),
+                2 | 3 | 4 | 5 => {
+                    let parent = normalized_seed_candidates
+                        [(*seed as usize) % normalized_seed_candidates.len()];
+                    normalize_candidate_to_search_space(
+                        search_space,
+                        mutate_candidate(search_space, parent, seed),
+                    )
+                }
+                _ => {
+                    let left = normalized_seed_candidates
+                        [(*seed as usize) % normalized_seed_candidates.len()];
+                    *seed = next_random(*seed);
+                    let right = normalized_seed_candidates
+                        [(*seed as usize) % normalized_seed_candidates.len()];
+                    normalize_candidate_to_search_space(
+                        search_space,
+                        mutate_candidate(
+                            search_space,
+                            crossover_candidate(search_space, left, right, seed),
+                            seed,
+                        ),
+                    )
+                }
+            }
+        };
+        if remember_candidate(&mut seen, candidate) {
+            population.push(candidate);
+        }
+    }
+
+    population
+}
+
+fn normalize_candidate_to_search_space(
+    search_space: OptimizationSearchSpace,
+    candidate: ReplayStrategyConfig,
+) -> ReplayStrategyConfig {
+    optimizer_strategy::normalize_candidate_to_search_space(search_space, candidate)
+}
+
+fn validate_trade_management_search_space(search_space: &OptimizationSearchSpace) -> Result<()> {
+    optimizer_strategy::validate_strategy_search_space(search_space)?;
+    if !optimizer_strategy::uses_common_trade_management(search_space) {
+        return Ok(());
+    }
+
+    let (_, stop_max) = search_space.stop_loss_points.normalized();
+    if stop_max <= f64::EPSILON {
+        bail!("Stop loss range must allow positive values.");
+    }
+
+    if feasible_reward_multiple_bounds(search_space).is_none() {
+        bail!(
+            "Reward multiple range does not allow any target-to-stop ratio between {:.2}x and {:.2}x. Widen the reward-multiple range or move it back inside the healthy band.",
+            MIN_EXIT_REWARD_TO_RISK_RATIO,
+            MAX_EXIT_REWARD_TO_RISK_RATIO
+        );
+    }
+
+    Ok(())
+}
+
+fn normalize_trade_management(
+    stop_loss_points: f64,
+    reward_multiple: f64,
+    search_space: OptimizationSearchSpace,
+) -> tradebot_strategy_sdk::TradeManagementConfig {
+    let (stop_min, stop_max) = search_space.stop_loss_points.normalized();
+    let (reward_min, reward_max) = feasible_reward_multiple_bounds(&search_space)
+        .unwrap_or_else(|| search_space.reward_multiple.normalized());
+    let normalized_stop = stop_loss_points.clamp(stop_min.max(0.0), stop_max.max(0.0)).max(0.0);
+    let normalized_reward = reward_multiple.clamp(reward_min, reward_max.max(reward_min)).max(0.0);
+
+    tradebot_strategy_sdk::TradeManagementConfig {
+        stop_loss_points: normalized_stop,
+        reward_multiple: normalized_reward,
+    }
+}
+
+fn feasible_reward_multiple_bounds(search_space: &OptimizationSearchSpace) -> Option<(f64, f64)> {
+    let (reward_min, reward_max) = search_space.reward_multiple.normalized();
+    let bounded_min = reward_min.max(MIN_EXIT_REWARD_TO_RISK_RATIO);
+    let bounded_max = reward_max.min(MAX_EXIT_REWARD_TO_RISK_RATIO);
+
+    if bounded_min <= bounded_max {
+        Some((bounded_min.max(0.0), bounded_max.max(0.0)))
+    } else {
+        None
+    }
+}
+
+fn remember_candidate(seen: &mut BTreeSet<String>, candidate: ReplayStrategyConfig) -> bool {
+    let Ok(signature) = strategy_config_signature(candidate) else {
+        return true;
+    };
+    seen.insert(signature)
+}
+
+fn strategy_config_signature(candidate: ReplayStrategyConfig) -> Result<String> {
+    serialize_strategy_manifest(&strategy_manifest_for_config(candidate)?)
+}
+
+fn crossover_candidate(
+    search_space: OptimizationSearchSpace,
+    left: ReplayStrategyConfig,
+    right: ReplayStrategyConfig,
+    seed: &mut u64,
+) -> ReplayStrategyConfig {
+    optimizer_strategy::crossover_candidate(search_space, left, right, seed)
+}
+
+fn mutate_candidate(
+    search_space: OptimizationSearchSpace,
+    candidate: ReplayStrategyConfig,
+    seed: &mut u64,
+) -> ReplayStrategyConfig {
+    optimizer_strategy::mutate_candidate(search_space, candidate, seed)
 }
 
 fn walk_forward_windows(
     bars: &[Bar],
     request: &HistoricalDataRequest,
     training_percent: usize,
-) -> Result<(WalkForwardWindow, WalkForwardWindow)> {
-    if bars.len() < 4 {
-        bail!("Need at least 4 bars to run walk-forward optimization.");
+) -> Result<(WalkForwardWindow, WalkForwardWindow, WalkForwardWindow)> {
+    if bars.len() < 6 {
+        bail!("Need at least 6 bars to run train/validation/test optimization.");
+    }
+
+    let test_start_index = final_calendar_months_start_index(bars, DEFAULT_TEST_WINDOW_MONTHS)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Could not reserve the final {} calendar months for test.",
+                DEFAULT_TEST_WINDOW_MONTHS
+            )
+        })?;
+    if test_start_index == 0 {
+        bail!(
+            "Need bars before the final {} calendar months so separate training and validation windows can be reserved.",
+            DEFAULT_TEST_WINDOW_MONTHS
+        );
+    }
+
+    let (pre_test_bars, test_bars) = bars.split_at(test_start_index);
+    if pre_test_bars.len() < 2 || test_bars.is_empty() {
+        bail!(
+            "Optimization requires non-empty training, validation, and final-{}-months test windows.",
+            DEFAULT_TEST_WINDOW_MONTHS
+        );
     }
 
     let training_percent = training_percent.clamp(10, 90);
-    let split_index = ((bars.len() * training_percent) / 100).clamp(1, bars.len() - 1);
-    let (training_bars, validation_bars) = bars.split_at(split_index);
+    let split_index =
+        ((pre_test_bars.len() * training_percent) / 100).clamp(1, pre_test_bars.len() - 1);
+    let training_window = build_walk_forward_window(request, bars, 0, split_index);
+    let validation_window = build_walk_forward_window(request, bars, split_index, test_start_index);
+    let test_window = build_walk_forward_window(request, bars, test_start_index, bars.len());
 
-    if training_bars.is_empty() || validation_bars.is_empty() {
-        bail!("Walk-forward split produced an empty training or validation window.");
+    if training_window.bars.is_empty()
+        || validation_window.bars.is_empty()
+        || test_window.bars.is_empty()
+    {
+        bail!("Walk-forward split produced an empty training, validation, or test window.");
     }
 
-    Ok((
-        WalkForwardWindow {
-            request: HistoricalDataRequest {
-                root: request.root,
-                timeframe: request.timeframe,
-                start: training_bars.first().map(|bar| bar.timestamp).unwrap_or(request.start),
-                end: training_bars.last().map(|bar| bar.timestamp).unwrap_or(request.end),
-            },
-            bars: training_bars.to_vec(),
-            window: optimization_window(training_bars),
-        },
-        WalkForwardWindow {
-            request: HistoricalDataRequest {
-                root: request.root,
-                timeframe: request.timeframe,
-                start: validation_bars.first().map(|bar| bar.timestamp).unwrap_or(request.start),
-                end: validation_bars.last().map(|bar| bar.timestamp).unwrap_or(request.end),
-            },
-            bars: validation_bars.to_vec(),
-            window: optimization_window(validation_bars),
-        },
-    ))
+    if training_window.end_index_exclusive > validation_window.start_index
+        || validation_window.end_index_exclusive > test_window.start_index
+    {
+        bail!("Walk-forward split must produce disjoint training, validation, and test windows.");
+    }
+
+    Ok((training_window, validation_window, test_window))
 }
 
-fn optimization_window(bars: &[Bar]) -> OptimizationWindow {
+fn final_calendar_months_start_index(bars: &[Bar], month_count: usize) -> Option<usize> {
+    if month_count == 0 {
+        return Some(bars.len());
+    }
+
+    let mut distinct_months = Vec::with_capacity(month_count);
+    for bar in bars.iter().rev() {
+        let current_month = (bar.timestamp.year(), bar.timestamp.month());
+        if distinct_months.last().copied() != Some(current_month) {
+            distinct_months.push(current_month);
+            if distinct_months.len() == month_count {
+                return bars.iter().position(|candidate| {
+                    candidate.timestamp.year() == current_month.0
+                        && candidate.timestamp.month() == current_month.1
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn hydrate_snapshot_window_indices(bars: &[Bar], snapshot: &mut OptimizationSessionSnapshot) {
+    hydrate_window_indices(bars, &mut snapshot.optimization_window);
+    hydrate_window_indices(bars, &mut snapshot.validation_window);
+    hydrate_window_indices(bars, &mut snapshot.test_window);
+}
+
+fn snapshot_matches_current_split_policy(
+    bars: &[Bar],
+    request: &HistoricalDataRequest,
+    snapshot: &OptimizationSessionSnapshot,
+) -> bool {
+    let Ok((training, validation, test)) =
+        walk_forward_windows(bars, request, snapshot.search_space.walk_forward_training_percent)
+    else {
+        return false;
+    };
+
+    same_window(&snapshot.optimization_window, &training.window)
+        && same_window(&snapshot.validation_window, &validation.window)
+        && same_window(&snapshot.test_window, &test.window)
+}
+
+fn snapshot_matches_current_request(
+    request: &HistoricalDataRequest,
+    snapshot: &OptimizationSessionSnapshot,
+) -> bool {
+    snapshot.root == request.root.as_str()
+        && snapshot.timeframe == request.timeframe.label()
+        && snapshot.request_start == request.start
+        && snapshot.request_end == request.end
+}
+
+fn same_window(left: &OptimizationWindow, right: &OptimizationWindow) -> bool {
+    left.start == right.start
+        && left.end == right.end
+        && left.start_index == right.start_index
+        && left.end_index_exclusive == right.end_index_exclusive
+}
+
+fn hydrate_window_indices(bars: &[Bar], window: &mut OptimizationWindow) {
+    if window.end_index_exclusive > window.start_index && window.end_index_exclusive <= bars.len() {
+        return;
+    }
+
+    let Some(start_index) = bars.iter().position(|bar| bar.timestamp == window.start) else {
+        return;
+    };
+    let Some(end_index) = bars.iter().rposition(|bar| bar.timestamp == window.end) else {
+        return;
+    };
+
+    if start_index <= end_index {
+        window.start_index = start_index;
+        window.end_index_exclusive = end_index + 1;
+    }
+}
+
+fn build_walk_forward_window(
+    request: &HistoricalDataRequest,
+    source_bars: &[Bar],
+    start_index: usize,
+    end_index_exclusive: usize,
+) -> WalkForwardWindow {
+    let bars = source_bars[start_index..end_index_exclusive].to_vec();
+    let start = bars.first().map(|bar| bar.timestamp).unwrap_or(request.start);
+    let end = bars.last().map(|bar| bar.timestamp).unwrap_or(request.end);
+
+    WalkForwardWindow {
+        request: HistoricalDataRequest {
+            root: request.root,
+            timeframe: request.timeframe,
+            start,
+            end,
+        },
+        window: optimization_window(&bars, start_index, end_index_exclusive),
+        bars,
+        start_index,
+        end_index_exclusive,
+    }
+}
+
+fn optimization_window(
+    bars: &[Bar],
+    start_index: usize,
+    end_index_exclusive: usize,
+) -> OptimizationWindow {
     let Some(first_bar) = bars.first() else {
         return OptimizationWindow {
             start: Utc::now(),
             end: Utc::now(),
             label: "No bars".to_string(),
+            start_index,
+            end_index_exclusive,
         };
     };
     let Some(last_bar) = bars.last() else {
@@ -897,6 +1852,8 @@ fn optimization_window(bars: &[Bar]) -> OptimizationWindow {
             start: Utc::now(),
             end: Utc::now(),
             label: "No bars".to_string(),
+            start_index,
+            end_index_exclusive,
         };
     };
 
@@ -909,6 +1866,8 @@ fn optimization_window(bars: &[Bar]) -> OptimizationWindow {
             last_bar.timestamp.format("%Y-%m-%d %H:%M"),
             bars.len()
         ),
+        start_index,
+        end_index_exclusive,
     }
 }
 
@@ -921,23 +1880,39 @@ fn replay_window_slice(
         return (bars.to_vec(), request.clone());
     };
 
+    // Prefer persisted index ranges when they are available so Replay uses the exact same bars
+    // the optimizer ranked, even after pause/resume or app restart.
+    if window.end_index_exclusive > window.start_index && window.end_index_exclusive <= bars.len() {
+        let window_bars = bars[window.start_index..window.end_index_exclusive].to_vec();
+        if let (Some(first_bar), Some(last_bar)) = (window_bars.first(), window_bars.last()) {
+            let start = first_bar.timestamp;
+            let end = last_bar.timestamp;
+            return (
+                window_bars,
+                HistoricalDataRequest {
+                    root: request.root,
+                    timeframe: request.timeframe,
+                    start,
+                    end,
+                },
+            );
+        }
+    }
+
     let window_bars = bars
         .iter()
         .filter(|bar| bar.timestamp >= window.start && bar.timestamp <= window.end)
         .cloned()
         .collect::<Vec<_>>();
-
-    let window_request = HistoricalDataRequest {
-        root: request.root,
-        timeframe: request.timeframe,
-        start: window.start,
-        end: window.end,
-    };
-
-    if window_bars.is_empty() {
-        (bars.to_vec(), request.clone())
+    if let (Some(first_bar), Some(last_bar)) = (window_bars.first(), window_bars.last()) {
+        let start = first_bar.timestamp;
+        let end = last_bar.timestamp;
+        (
+            window_bars,
+            HistoricalDataRequest { root: request.root, timeframe: request.timeframe, start, end },
+        )
     } else {
-        (window_bars, window_request)
+        (bars.to_vec(), request.clone())
     }
 }
 
@@ -1035,8 +2010,14 @@ fn split_walk_forward_window(
                 start: start_at,
                 end: end_at,
             },
-            window: optimization_window(&bars),
+            window: optimization_window(
+                &bars,
+                window.start_index + cursor,
+                window.start_index + end,
+            ),
             bars,
+            start_index: window.start_index + cursor,
+            end_index_exclusive: window.start_index + end,
         });
         cursor = end;
     }
@@ -1049,7 +2030,7 @@ fn evaluate_validation_stability(
     search_space: &OptimizationSearchSpace,
     backtest_config: &BacktestConfig,
     simulation_settings: &SimulationSettings,
-    config: FairValueGapConfig,
+    config: ReplayStrategyConfig,
 ) -> Result<ValidationStabilitySummary> {
     let mut slice_values = Vec::with_capacity(slices.len());
 
@@ -1058,20 +2039,20 @@ fn evaluate_validation_stability(
             collect_raw_strategy_signals(
                 &slice.bars,
                 backtest_config.roll_days_before_expiry,
-                backtest_config.risk_rules.max_contracts,
-                backtest_config.risk_rules.daily_loss_limit,
+                simulation_settings.max_contracts.max(1),
+                simulation_settings.daily_loss_limit.max(0.0),
                 config,
             )
             .raw_signal_count as f64
         } else {
-            let mut slice_backtest_config = backtest_config.clone();
-            slice_backtest_config.simulation_settings = *simulation_settings;
-            let mut replay = build_fair_value_gap_replay(
+            let slice_backtest_config =
+                with_simulation_settings(backtest_config, *simulation_settings);
+            let mut replay = build_manifest_replay(
                 slice.bars.clone(),
                 slice.request.clone(),
                 slice_backtest_config,
                 config,
-            );
+            )?;
             while replay.step()? {}
             replay.report().metrics.realized_pnl
         };
@@ -1149,9 +2130,14 @@ fn collect_raw_strategy_signals(
     roll_days_before_expiry: u64,
     max_contracts: i32,
     daily_loss_limit: f64,
-    strategy_config: FairValueGapConfig,
+    strategy_config: ReplayStrategyConfig,
 ) -> RawStrategySummary {
-    let mut strategy = FairValueGapStrategy::new(strategy_config);
+    let mut strategy = StrategyRegistry::default()
+        .create(
+            &strategy_manifest_for_config(strategy_config)
+                .expect("built-in config should serialize"),
+        )
+        .expect("built-in config should instantiate");
     let roll_policy = QuarterlyRollPolicy::new(roll_days_before_expiry);
     let mut recent_signals = Vec::new();
     let mut markers = Vec::new();
@@ -1166,9 +2152,10 @@ fn collect_raw_strategy_signals(
             risk_snapshot,
         };
 
-        let Some(signal) = strategy.on_bar(&context, bar) else {
+        let Some(decision) = strategy.on_bar(&context, bar) else {
             continue;
         };
+        let signal = decision.signal;
 
         raw_signal_count += 1;
         markers.push(ReplaySignalMarker { generated_at: signal.generated_at, side: signal.side });
@@ -1189,8 +2176,8 @@ fn build_replay_compare_overlay(
     bars: &[Bar],
     _request: &HistoricalDataRequest,
     backtest_config: &BacktestConfig,
-    base_config: FairValueGapConfig,
-    candidate_config: FairValueGapConfig,
+    base_config: ReplayStrategyConfig,
+    candidate_config: ReplayStrategyConfig,
 ) -> ReplayCompareOverlay {
     // Reuse the same raw-strategy pass that powers optimization scoring so the replay overlay
     // shows the exact structural differences the optimizer ranked.
@@ -1283,13 +2270,13 @@ fn sanitize_filename(raw: &str) -> String {
 fn optimization_seed(search_space: &OptimizationSearchSpace) -> u64 {
     let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
 
+    fold_str(&mut seed, search_space.strategy_config.strategy_name());
     fold_usize(&mut seed, search_space.walk_forward_training_percent);
     fold_usize(&mut seed, search_space.validation_slice_count);
     fold_usize(&mut seed, search_space.min_validation_closed_trades);
-    fold_float_range(&mut seed, search_space.min_gap_points);
-    fold_float_range(&mut seed, search_space.min_displacement_points);
-    fold_integer_range(&mut seed, search_space.max_gap_age_bars);
-    fold_float_range(&mut seed, search_space.entry_level_ratio);
+    optimizer_strategy::fold_strategy_seed(search_space, &mut seed);
+    fold_float_range(&mut seed, search_space.stop_loss_points);
+    fold_float_range(&mut seed, search_space.reward_multiple);
 
     seed
 }
@@ -1301,16 +2288,16 @@ fn fold_float_range(seed: &mut u64, range: OptimizationFloatRange) {
     }
 }
 
-fn fold_integer_range(seed: &mut u64, range: OptimizationIntegerRange) {
-    for value in [range.min as u64, range.max as u64, range.guess as u64] {
-        *seed ^= value.rotate_left(7);
-        *seed = next_random(*seed);
-    }
-}
-
 fn fold_usize(seed: &mut u64, value: usize) {
     *seed ^= (value as u64).rotate_left(11);
     *seed = next_random(*seed);
+}
+
+fn fold_str(seed: &mut u64, value: &str) {
+    for byte in value.bytes() {
+        *seed ^= (byte as u64).rotate_left(5);
+        *seed = next_random(*seed);
+    }
 }
 
 fn next_random(seed: u64) -> u64 {
@@ -1319,28 +2306,6 @@ fn next_random(seed: u64) -> u64 {
     next ^= next >> 7;
     next ^= next << 17;
     next
-}
-
-fn random_f64_inclusive(seed: &mut u64, range: OptimizationFloatRange) -> f64 {
-    let (min, max) = range.normalized();
-    if (max - min).abs() < f64::EPSILON {
-        return min;
-    }
-
-    *seed = next_random(*seed);
-    let ratio = (*seed as f64) / (u64::MAX as f64);
-    min + (max - min) * ratio
-}
-
-fn random_usize_inclusive(seed: &mut u64, range: OptimizationIntegerRange) -> usize {
-    let (min, max) = range.normalized();
-    if min >= max {
-        return min;
-    }
-
-    *seed = next_random(*seed);
-    let span = max - min + 1;
-    min + (*seed as usize % span)
 }
 
 fn report_win_rate(report: &BacktestReport) -> f64 {
@@ -1392,6 +2357,224 @@ fn dominant_block_reason(report: &BacktestReport) -> Option<String> {
     counts.into_iter().max_by_key(|(_, count)| *count).map(|(reason, _)| reason)
 }
 
+fn optimization_candidate_record(
+    evaluation: EvaluatedCandidate,
+    search_space: &OptimizationSearchSpace,
+) -> OptimizationCandidate {
+    OptimizationCandidate {
+        training_rank: evaluation.training_rank,
+        config: evaluation.config,
+        score: evaluation.training_objective_value,
+        validation_score: evaluation.validation_score,
+        objective_value: evaluation.training_objective_value,
+        validation_objective_value: evaluation.validation_objective_value,
+        realized_pnl: evaluation.optimization_report.metrics.realized_pnl,
+        gross_realized_pnl: evaluation.optimization_report.metrics.gross_realized_pnl,
+        commissions_paid: evaluation.optimization_report.metrics.commissions_paid,
+        max_drawdown: evaluation.optimization_report.metrics.max_drawdown,
+        closed_trades: evaluation.optimization_report.metrics.closed_trades,
+        generated_signals: evaluation.optimization_report.metrics.generated_signals,
+        blocked_signals: evaluation.optimization_report.metrics.blocked_signals,
+        win_rate: evaluation.optimization_report.metrics.trade_quality.win_rate,
+        payoff_ratio: evaluation.optimization_report.metrics.trade_quality.payoff_ratio,
+        profit_factor: evaluation.optimization_report.metrics.trade_quality.profit_factor,
+        expectancy: evaluation.optimization_report.metrics.trade_quality.expectancy,
+        average_trade_net_pnl: average_trade_net_pnl(&evaluation.optimization_report),
+        saved_run_name: String::new(),
+        validation_run_name: String::new(),
+        test_run_name: String::new(),
+        dominant_blocker: dominant_block_reason(&evaluation.optimization_report),
+        raw_signal_count: evaluation.optimization_raw_strategy.raw_signal_count,
+        validation_raw_signal_count: evaluation.validation_raw_strategy.raw_signal_count,
+        test_raw_signal_count: evaluation.test_raw_strategy.raw_signal_count,
+        recent_signals: evaluation.optimization_raw_strategy.recent_signals,
+        validation_recent_signals: evaluation.validation_raw_strategy.recent_signals,
+        test_recent_signals: evaluation.test_raw_strategy.recent_signals,
+        trade_preview: recent_trade_preview(&evaluation.optimization_report),
+        validation_trade_preview: recent_trade_preview(&evaluation.validation_report),
+        test_trade_preview: recent_trade_preview(&evaluation.test_report),
+        validation_realized_pnl: evaluation.validation_report.metrics.realized_pnl,
+        validation_gross_realized_pnl: evaluation.validation_report.metrics.gross_realized_pnl,
+        validation_commissions_paid: evaluation.validation_report.metrics.commissions_paid,
+        validation_max_drawdown: evaluation.validation_report.metrics.max_drawdown,
+        validation_closed_trades: evaluation.validation_report.metrics.closed_trades,
+        validation_generated_signals: evaluation.validation_report.metrics.generated_signals,
+        validation_blocked_signals: evaluation.validation_report.metrics.blocked_signals,
+        validation_win_rate: evaluation.validation_report.metrics.trade_quality.win_rate,
+        validation_payoff_ratio: evaluation.validation_report.metrics.trade_quality.payoff_ratio,
+        validation_profit_factor: evaluation.validation_report.metrics.trade_quality.profit_factor,
+        validation_expectancy: evaluation.validation_report.metrics.trade_quality.expectancy,
+        validation_average_trade_net_pnl: average_trade_net_pnl(&evaluation.validation_report),
+        validation_dominant_blocker: dominant_block_reason(&evaluation.validation_report),
+        validation_slice_count: evaluation.validation_stability.slice_count,
+        validation_supporting_slices: evaluation.validation_stability.supporting_slices,
+        validation_weak_slices: evaluation.validation_stability.weak_slices,
+        validation_stability_score: evaluation.validation_stability.stability_score,
+        validation_best_slice_value: evaluation.validation_stability.best_slice_value,
+        validation_worst_slice_value: evaluation.validation_stability.worst_slice_value,
+        min_validation_closed_trades: search_space.min_validation_closed_trades,
+        validation_trade_floor_met: evaluation.validation_report.metrics.closed_trades
+            >= search_space.min_validation_closed_trades,
+        test_objective_value: evaluation.test_objective_value,
+        test_realized_pnl: evaluation.test_report.metrics.realized_pnl,
+        test_gross_realized_pnl: evaluation.test_report.metrics.gross_realized_pnl,
+        test_commissions_paid: evaluation.test_report.metrics.commissions_paid,
+        test_max_drawdown: evaluation.test_report.metrics.max_drawdown,
+        test_closed_trades: evaluation.test_report.metrics.closed_trades,
+        test_generated_signals: evaluation.test_report.metrics.generated_signals,
+        test_blocked_signals: evaluation.test_report.metrics.blocked_signals,
+        test_win_rate: evaluation.test_report.metrics.trade_quality.win_rate,
+        test_payoff_ratio: evaluation.test_report.metrics.trade_quality.payoff_ratio,
+        test_profit_factor: evaluation.test_report.metrics.trade_quality.profit_factor,
+        test_expectancy: evaluation.test_report.metrics.trade_quality.expectancy,
+        test_average_trade_net_pnl: average_trade_net_pnl(&evaluation.test_report),
+        test_dominant_blocker: dominant_block_reason(&evaluation.test_report),
+    }
+}
+
+fn optimized_strategy_result_record(
+    runtime: &EvolutionRuntime,
+    candidate: &OptimizationCandidate,
+) -> Result<OptimizedStrategyResultRecord> {
+    Ok(OptimizedStrategyResultRecord {
+        strategy_name: candidate.config.strategy_name().to_string(),
+        strategy_signature: strategy_config_signature(candidate.config)?,
+        strategy_config_json: serde_json::to_string(&candidate.config)?,
+        simulation_settings_json: serde_json::to_string(&runtime.simulation_settings)?,
+        optimization_mode: runtime.search_space.mode.label().to_string(),
+        optimization_objective: runtime.search_space.objective.label().to_string(),
+        root: runtime.test_window.request.root.as_str().to_string(),
+        timeframe: runtime.test_window.request.timeframe.label().to_string(),
+        test_start_at: runtime.test_window.request.start.to_rfc3339(),
+        test_end_at: runtime.test_window.request.end.to_rfc3339(),
+        validation_score: candidate.validation_score,
+        validation_objective_value: candidate.validation_objective_value,
+        test_objective_value: candidate.test_objective_value,
+        test_realized_pnl: candidate.test_realized_pnl,
+        test_gross_realized_pnl: candidate.test_gross_realized_pnl,
+        test_commissions_paid: candidate.test_commissions_paid,
+        test_max_drawdown: candidate.test_max_drawdown,
+        test_closed_trades: candidate.test_closed_trades,
+        test_generated_signals: candidate.test_generated_signals,
+        test_blocked_signals: candidate.test_blocked_signals,
+        test_win_rate: candidate.test_win_rate,
+        test_profit_factor: candidate.test_profit_factor,
+        test_expectancy: candidate.test_expectancy,
+        test_average_trade_net_pnl: candidate.test_average_trade_net_pnl,
+    })
+}
+
+fn optimized_strategy_result_records(
+    runtime: &EvolutionRuntime,
+) -> Result<Vec<OptimizedStrategyResultRecord>> {
+    runtime
+        .elite_archive
+        .iter()
+        .map(|candidate| optimized_strategy_result_record(runtime, candidate))
+        .collect()
+}
+
+fn persist_strategy_leaderboard_entries(
+    repository: &SqliteRepository,
+    records: &[OptimizedStrategyResultRecord],
+) -> Result<()> {
+    for record in records {
+        repository.upsert_optimized_strategy_result(record)?;
+    }
+    Ok(())
+}
+
+fn merge_candidate_into_archive(
+    archive: &mut Vec<OptimizationCandidate>,
+    candidate: OptimizationCandidate,
+    optimization_mode: OptimizationMode,
+) {
+    archive.push(candidate);
+    archive.sort_by(|left, right| match optimization_mode {
+        OptimizationMode::StrategyOnly => right
+            .validation_score
+            .total_cmp(&left.validation_score)
+            .then_with(|| left.training_rank.cmp(&right.training_rank)),
+        OptimizationMode::ExecutionAware => candidate_promotion_ready(right)
+            .cmp(&candidate_promotion_ready(left))
+            .then_with(|| candidate_health_score(right).cmp(&candidate_health_score(left)))
+            .then_with(|| right.validation_score.total_cmp(&left.validation_score))
+            .then_with(|| left.training_rank.cmp(&right.training_rank)),
+    });
+    let mut seen = BTreeSet::new();
+    archive.retain(|candidate| {
+        let Ok(signature) = strategy_config_signature(candidate.config) else {
+            return true;
+        };
+        seen.insert(signature)
+    });
+    archive.truncate(OPTIMIZATION_KEEP_COUNT);
+}
+
+fn candidate_health_score(candidate: &OptimizationCandidate) -> usize {
+    let mut score = 0usize;
+
+    if candidate.validation_trade_floor_met {
+        score += 1;
+    }
+    if candidate.validation_stability_score >= MIN_PROMOTION_STABILITY_SCORE {
+        score += 1;
+    }
+    if candidate.validation_realized_pnl > 0.0 {
+        score += 1;
+    }
+    if candidate.validation_closed_trades > 0 && candidate.validation_profit_factor > 1.0 {
+        score += 1;
+    }
+    if candidate.validation_closed_trades > 0 && candidate.validation_expectancy > 0.0 {
+        score += 1;
+    }
+    if candidate.test_realized_pnl > 0.0 {
+        score += 1;
+    }
+    if candidate.test_closed_trades > 0 && candidate.test_profit_factor > 1.0 {
+        score += 1;
+    }
+    if candidate.test_closed_trades > 0 && candidate.test_expectancy > 0.0 {
+        score += 1;
+    }
+    if candidate_exit_ratio(candidate).is_some_and(|ratio| {
+        ratio >= MIN_EXIT_REWARD_TO_RISK_RATIO && ratio <= MAX_EXIT_REWARD_TO_RISK_RATIO
+    }) {
+        score += 1;
+    }
+
+    score
+}
+
+fn candidate_promotion_ready(candidate: &OptimizationCandidate) -> bool {
+    candidate.validation_trade_floor_met
+        && candidate.validation_stability_score >= MIN_PROMOTION_STABILITY_SCORE
+        && candidate.validation_realized_pnl > 0.0
+        && candidate.validation_closed_trades > 0
+        && candidate.validation_profit_factor > 1.0
+        && candidate.validation_expectancy > 0.0
+        && candidate.test_closed_trades > 0
+        && candidate.test_realized_pnl > 0.0
+        && candidate.test_profit_factor > 1.0
+        && candidate.test_expectancy > 0.0
+        && candidate_exit_ratio(candidate).is_some_and(|ratio| {
+            ratio >= MIN_EXIT_REWARD_TO_RISK_RATIO && ratio <= MAX_EXIT_REWARD_TO_RISK_RATIO
+        })
+}
+
+fn candidate_exit_ratio(candidate: &OptimizationCandidate) -> Option<f64> {
+    let trade_management = strategy_trade_management(candidate.config);
+
+    if trade_management.stop_loss_points <= f64::EPSILON
+        || trade_management.reward_multiple() <= f64::EPSILON
+    {
+        None
+    } else {
+        Some(trade_management.reward_multiple())
+    }
+}
+
 fn seed_fixture_data(
     root: ContractRoot,
     timeframe: Timeframe,
@@ -1436,13 +2619,27 @@ fn fixtures_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        ValidationStabilitySummary, summarize_validation_stability, validation_ranking_score,
+        EvolutionOptimizerController, MAX_EXIT_REWARD_TO_RISK_RATIO, MIN_EXIT_REWARD_TO_RISK_RATIO,
+        ValidationStabilitySummary, build_generation_population, hydrate_window_indices,
+        normalize_trade_management, optimization_seed, replay_window_slice,
+        snapshot_matches_current_split_policy, summarize_validation_stability,
+        validate_trade_management_search_space, validation_ranking_score, walk_forward_windows,
     };
+    use chrono::{Datelike, Duration, NaiveTime, TimeZone, Utc};
+    use std::{collections::BTreeSet, fs, path::PathBuf};
     use tradebot_backtest::{BacktestMetrics, BacktestReport, TradeQualityMetrics};
-    use tradebot_domain::RiskSnapshot;
+    use tradebot_domain::{
+        Bar, ContractRoot, InstrumentId, PropRuleSettings, ReplayExecutionMode, RiskSnapshot,
+        SimulationSettings, Timeframe,
+    };
+    use tradebot_engine::HistoricalDataRequest;
+    use tradebot_storage::SqliteRepository;
+    use tradebot_strategy_sdk::FairValueGapConfig;
     use tradebot_tui::{
-        OptimizationFloatRange, OptimizationIntegerRange, OptimizationMode, OptimizationObjective,
-        OptimizationSearchSpace,
+        OptimizationCandidate, OptimizationCandidateBudget, OptimizationFloatRange,
+        OptimizationGenerationPoint, OptimizationIntegerRange, OptimizationMode,
+        OptimizationObjective, OptimizationSearchSpace, OptimizationSessionSnapshot,
+        OptimizationSessionStatus, OptimizationWindow, ReplayOptimizer, ReplayStrategyConfig,
     };
 
     #[test]
@@ -1460,8 +2657,10 @@ mod tests {
     #[test]
     fn validation_ranking_penalizes_thin_and_unstable_candidates() {
         let search_space = OptimizationSearchSpace {
+            strategy_config: ReplayStrategyConfig::FairValueGap(FairValueGapConfig::default()),
             mode: OptimizationMode::ExecutionAware,
             objective: OptimizationObjective::HighestValidationNetPnl,
+            candidate_budget: OptimizationCandidateBudget::Thousand,
             walk_forward_training_percent: 70,
             validation_slice_count: 3,
             min_validation_closed_trades: 5,
@@ -1474,6 +2673,26 @@ mod tests {
             min_displacement_points: OptimizationFloatRange { min: 2.0, max: 6.0, guess: 4.0 },
             max_gap_age_bars: OptimizationIntegerRange { min: 6, max: 24, guess: 12 },
             entry_level_ratio: OptimizationFloatRange { min: 0.0, max: 1.0, guess: 0.5 },
+            opening_box_breakout_buffer_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.0,
+                guess: 0.25,
+            },
+            opening_box_midpoint_tolerance_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.5,
+                guess: 0.5,
+            },
+            opening_box_rejection_wick_buffer_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.0,
+                guess: 0.25,
+            },
+            opening_box_max_retest_bars: OptimizationIntegerRange { min: 4, max: 40, guess: 20 },
+            short_window: OptimizationIntegerRange { min: 4, max: 12, guess: 8 },
+            long_window: OptimizationIntegerRange { min: 8, max: 24, guess: 16 },
+            stop_loss_points: OptimizationFloatRange { min: 4.0, max: 12.0, guess: 8.0 },
+            reward_multiple: OptimizationFloatRange { min: 0.75, max: 2.25, guess: 1.5 },
         };
         let thin_report = report(20.0, 12.0, 1);
         let robust_report = report(20.0, 12.0, 6);
@@ -1503,6 +2722,305 @@ mod tests {
         assert!(robust_score > thin_score);
     }
 
+    #[test]
+    fn walk_forward_windows_are_disjoint_and_cover_the_full_request() {
+        let bars = sample_optimizer_bars();
+        let request = HistoricalDataRequest {
+            root: ContractRoot::Mnq,
+            timeframe: Timeframe::OneMinute,
+            start: bars.first().expect("sample bars").timestamp,
+            end: bars.last().expect("sample bars").timestamp,
+        };
+
+        let (training, validation, test) =
+            walk_forward_windows(&bars, &request, 70).expect("walk-forward split");
+
+        assert_eq!(training.start_index, 0);
+        assert_eq!(training.end_index_exclusive, validation.start_index);
+        assert_eq!(validation.end_index_exclusive, test.start_index);
+        assert_eq!(test.end_index_exclusive, bars.len());
+        assert_eq!(training.bars.len() + validation.bars.len() + test.bars.len(), bars.len());
+        assert_eq!(test.window.start.month(), 1);
+        assert_eq!(test.window.start.year(), 2026);
+    }
+
+    #[test]
+    fn replay_window_slice_matches_the_exact_optimizer_window_bars() {
+        let bars = sample_optimizer_bars();
+        let request = HistoricalDataRequest {
+            root: ContractRoot::Mnq,
+            timeframe: Timeframe::OneMinute,
+            start: bars.first().expect("sample bars").timestamp,
+            end: bars.last().expect("sample bars").timestamp,
+        };
+        let (_training, validation, test) =
+            walk_forward_windows(&bars, &request, 70).expect("walk-forward split");
+
+        let (validation_replay_bars, validation_replay_request) =
+            replay_window_slice(&bars, &request, Some(&validation.window));
+        let (test_replay_bars, test_replay_request) =
+            replay_window_slice(&bars, &request, Some(&test.window));
+
+        assert_eq!(
+            validation_replay_bars.iter().map(|bar| bar.timestamp).collect::<Vec<_>>(),
+            validation.bars.iter().map(|bar| bar.timestamp).collect::<Vec<_>>()
+        );
+        assert_eq!(validation_replay_request.start, validation.request.start);
+        assert_eq!(validation_replay_request.end, validation.request.end);
+        assert_eq!(
+            test_replay_bars.iter().map(|bar| bar.timestamp).collect::<Vec<_>>(),
+            test.bars.iter().map(|bar| bar.timestamp).collect::<Vec<_>>()
+        );
+        assert_eq!(test_replay_request.start, test.request.start);
+        assert_eq!(test_replay_request.end, test.request.end);
+    }
+
+    #[test]
+    fn legacy_timestamp_only_windows_can_recover_exact_bar_indices() {
+        let bars = sample_optimizer_bars();
+        let mut window = tradebot_tui::OptimizationWindow {
+            start: bars[5].timestamp,
+            end: bars[9].timestamp,
+            label: "legacy".to_string(),
+            start_index: 0,
+            end_index_exclusive: 0,
+        };
+
+        hydrate_window_indices(&bars, &mut window);
+
+        assert_eq!(window.start_index, 5);
+        assert_eq!(window.end_index_exclusive, 10);
+    }
+
+    #[test]
+    fn snapshot_with_old_test_split_is_not_reused_under_new_policy() {
+        let bars = sample_optimizer_bars();
+        let request = HistoricalDataRequest {
+            root: ContractRoot::Mnq,
+            timeframe: Timeframe::OneMinute,
+            start: bars.first().expect("sample bars").timestamp,
+            end: bars.last().expect("sample bars").timestamp,
+        };
+        let (_training, _validation, test) =
+            walk_forward_windows(&bars, &request, 70).expect("walk-forward split");
+        let mut snapshot = OptimizationSessionSnapshot {
+            status: OptimizationSessionStatus::Paused,
+            root: request.root.as_str().to_string(),
+            timeframe: request.timeframe.label().to_string(),
+            request_start: request.start,
+            request_end: request.end,
+            search_space: sample_search_space(OptimizationObjective::HighestValidationNetPnl),
+            simulation_settings: SimulationSettings::default(),
+            optimization_window: OptimizationWindow {
+                start: bars.first().expect("sample bars").timestamp,
+                end: bars[30].timestamp,
+                label: "train".to_string(),
+                start_index: 0,
+                end_index_exclusive: 31,
+            },
+            validation_window: OptimizationWindow {
+                start: bars[31].timestamp,
+                end: bars[60].timestamp,
+                label: "validation".to_string(),
+                start_index: 31,
+                end_index_exclusive: 61,
+            },
+            test_window: OptimizationWindow {
+                start: bars[61].timestamp,
+                end: bars[90].timestamp,
+                label: "test".to_string(),
+                start_index: 61,
+                end_index_exclusive: 91,
+            },
+            generation: 1,
+            generation_budget: 1000,
+            generation_progress: 0,
+            total_evaluations: 0,
+            evaluations_per_second: 0.0,
+            survivor_budget: 31,
+            current_phase: "generation_screen".to_string(),
+            latest_status: "stale".to_string(),
+            incumbent: None,
+            elite_candidates: Vec::new(),
+            convergence: vec![OptimizationGenerationPoint {
+                generation: 1,
+                best_validation_score: 0.0,
+                median_validation_score: 0.0,
+                best_validation_objective: 0.0,
+                incumbent_validation_score: 0.0,
+            }],
+        };
+        snapshot.test_window.start = bars.last().expect("sample bars").timestamp;
+        snapshot.test_window.end = bars.last().expect("sample bars").timestamp;
+        snapshot.test_window.start_index = bars.len() - 1;
+        snapshot.test_window.end_index_exclusive = bars.len();
+
+        assert_ne!(snapshot.test_window.start, test.window.start);
+        assert!(!snapshot_matches_current_split_policy(&bars, &request, &snapshot));
+    }
+
+    #[test]
+    fn start_or_resume_rebuilds_runtime_when_objective_changes() {
+        let path = temporary_sqlite_path("objective-restart");
+        let repository = SqliteRepository::new(&path).expect("temporary sqlite repository");
+        let bars = sample_optimizer_bars();
+        let request = HistoricalDataRequest {
+            root: ContractRoot::Mnq,
+            timeframe: Timeframe::OneMinute,
+            start: bars.first().map(|bar| bar.timestamp).expect("sample bars").to_owned(),
+            end: bars.last().map(|bar| bar.timestamp).expect("sample bars").to_owned(),
+        };
+        let mut controller =
+            EvolutionOptimizerController::new(&repository, bars, request, sample_backtest_config())
+                .expect("controller");
+
+        let first_search = sample_search_space(OptimizationObjective::MostSignals);
+        controller
+            .start_or_resume(first_search, SimulationSettings::default())
+            .expect("start first search");
+        controller.pause().expect("pause first search");
+
+        let mut second_search = sample_search_space(OptimizationObjective::HighestValidationNetPnl);
+        second_search.stop_loss_points = OptimizationFloatRange { min: 3.0, max: 6.0, guess: 4.5 };
+        second_search.reward_multiple = OptimizationFloatRange { min: 1.5, max: 3.0, guess: 2.0 };
+
+        let restarted = controller
+            .start_or_resume(second_search, SimulationSettings::default())
+            .expect("restart with updated settings");
+
+        assert_eq!(restarted.search_space.objective, second_search.objective);
+        assert_eq!(restarted.search_space.stop_loss_points, second_search.stop_loss_points);
+        assert_eq!(restarted.search_space.reward_multiple, second_search.reward_multiple);
+        assert_eq!(restarted.generation, 1);
+        assert!(restarted.latest_status.contains("fresh search with the current settings"));
+
+        drop(controller);
+        drop(repository);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn stale_optimizer_snapshot_does_not_seed_initial_session_state() {
+        let path = temporary_sqlite_path("stale-optimizer-snapshot");
+        let repository = SqliteRepository::new(&path).expect("temporary sqlite repository");
+        let bars = sample_optimizer_bars();
+        let request = HistoricalDataRequest {
+            root: ContractRoot::Mnq,
+            timeframe: Timeframe::OneMinute,
+            start: bars.first().map(|bar| bar.timestamp).expect("sample bars"),
+            end: bars.last().map(|bar| bar.timestamp).expect("sample bars"),
+        };
+        let mut stale_snapshot =
+            sample_optimizer_snapshot(&bars, OptimizationObjective::MostSignals);
+        stale_snapshot.root = ContractRoot::Mes.as_str().to_string();
+        stale_snapshot.timeframe = Timeframe::FiveMinutes.label().to_string();
+        stale_snapshot.simulation_settings = SimulationSettings {
+            execution_mode: ReplayExecutionMode::FullExecutionConstraints,
+            max_contracts: 7,
+            daily_loss_limit: 1_234.0,
+            flatten_deadline_utc: NaiveTime::from_hms_opt(18, 0, 0).unwrap(),
+            require_delivery_channel: false,
+            ..SimulationSettings::default()
+        };
+        repository
+            .save_optimizer_state_json(&serde_json::to_string(&stale_snapshot).expect("serialize"))
+            .expect("persist stale snapshot");
+
+        let controller =
+            EvolutionOptimizerController::new(&repository, bars, request, sample_backtest_config())
+                .expect("controller");
+
+        assert!(controller.initial_strategy_config().is_none());
+        assert!(controller.initial_simulation_settings().is_none());
+
+        drop(controller);
+        drop(repository);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn generation_population_clamps_seed_trade_management_to_current_ranges() {
+        let search_space = sample_search_space(OptimizationObjective::HighestValidationNetPnl);
+        let mut tightened = search_space;
+        tightened.stop_loss_points = OptimizationFloatRange { min: 5.0, max: 6.0, guess: 5.5 };
+        tightened.reward_multiple = OptimizationFloatRange { min: 1.2, max: 1.4, guess: 1.3 };
+        let seed_candidate = ReplayStrategyConfig::FairValueGap(FairValueGapConfig {
+            trade_management: tradebot_strategy_sdk::TradeManagementConfig {
+                stop_loss_points: 30.0,
+                reward_multiple: 0.1,
+            },
+            ..FairValueGapConfig::default()
+        });
+        let mut rng_seed = optimization_seed(&tightened);
+        let population =
+            build_generation_population(tightened, 32, &mut rng_seed, &[seed_candidate]);
+
+        for candidate in population {
+            match candidate {
+                ReplayStrategyConfig::FairValueGap(config) => {
+                    assert!((5.0..=6.0).contains(&config.trade_management.stop_loss_points));
+                    assert!((1.2..=1.4).contains(&config.trade_management.reward_multiple()));
+                    let ratio = config.trade_management.reward_multiple();
+                    assert!(
+                        (MIN_EXIT_REWARD_TO_RISK_RATIO..=MAX_EXIT_REWARD_TO_RISK_RATIO)
+                            .contains(&ratio)
+                    );
+                }
+                _ => panic!("expected fair value gap population"),
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_trade_management_ranges_are_rejected() {
+        let mut search_space = sample_search_space(OptimizationObjective::HighestValidationNetPnl);
+        search_space.reward_multiple = OptimizationFloatRange { min: 0.1, max: 0.5, guess: 0.3 };
+
+        let error = validate_trade_management_search_space(&search_space)
+            .expect_err("pathological stop/target ranges should be rejected");
+        assert!(error.to_string().contains("target-to-stop ratio between 0.75x and 5.00x"));
+    }
+
+    #[test]
+    fn normalize_trade_management_clamps_extreme_exit_geometry() {
+        let mut search_space = sample_search_space(OptimizationObjective::HighestValidationNetPnl);
+        search_space.stop_loss_points =
+            OptimizationFloatRange { min: 4.0, max: 150.0, guess: 12.0 };
+        search_space.reward_multiple = OptimizationFloatRange { min: 0.2, max: 10.0, guess: 0.4 };
+
+        let normalized = normalize_trade_management(150.0, 0.2, search_space);
+        let ratio = normalized.reward_multiple();
+
+        assert!((4.0..=150.0).contains(&normalized.stop_loss_points));
+        assert!((0.75..=5.0).contains(&normalized.reward_multiple()));
+        assert!((MIN_EXIT_REWARD_TO_RISK_RATIO..=MAX_EXIT_REWARD_TO_RISK_RATIO).contains(&ratio));
+    }
+
+    #[test]
+    fn generation_population_varies_trade_management_candidates() {
+        let search_space = sample_search_space(OptimizationObjective::HighestValidationNetPnl);
+        let mut rng_seed = optimization_seed(&search_space);
+        let population = build_generation_population(
+            search_space,
+            64,
+            &mut rng_seed,
+            &[search_space.initial_guess_config()],
+        );
+
+        let distinct_trade_management = population
+            .into_iter()
+            .map(|candidate| match candidate {
+                ReplayStrategyConfig::FairValueGap(config) => (
+                    config.trade_management.stop_loss_points.to_bits(),
+                    config.trade_management.reward_multiple().to_bits(),
+                ),
+                _ => panic!("expected fair value gap population"),
+            })
+            .collect::<BTreeSet<_>>();
+
+        assert!(distinct_trade_management.len() > 4);
+    }
+
     fn report(realized_pnl: f64, max_drawdown: f64, closed_trades: usize) -> BacktestReport {
         BacktestReport {
             metrics: BacktestMetrics {
@@ -1523,5 +3041,217 @@ mod tests {
             recommendations: Vec::new(),
             trades: Vec::new(),
         }
+    }
+
+    fn sample_search_space(objective: OptimizationObjective) -> OptimizationSearchSpace {
+        OptimizationSearchSpace {
+            strategy_config: ReplayStrategyConfig::FairValueGap(FairValueGapConfig::default()),
+            mode: OptimizationMode::ExecutionAware,
+            objective,
+            candidate_budget: OptimizationCandidateBudget::Thousand,
+            walk_forward_training_percent: 70,
+            validation_slice_count: 3,
+            min_validation_closed_trades: 5,
+            entry_model: tradebot_strategy_sdk::FairValueGapEntryModel::StandardRetest,
+            setup_timeframe_minutes: 5,
+            confirmation_timeframe_minutes: 1,
+            entry_window_start_et: chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+            entry_window_end_et: chrono::NaiveTime::from_hms_opt(11, 0, 0).unwrap(),
+            min_gap_points: OptimizationFloatRange { min: 1.0, max: 3.0, guess: 2.0 },
+            min_displacement_points: OptimizationFloatRange { min: 2.0, max: 6.0, guess: 4.0 },
+            max_gap_age_bars: OptimizationIntegerRange { min: 6, max: 24, guess: 12 },
+            entry_level_ratio: OptimizationFloatRange { min: 0.0, max: 1.0, guess: 0.5 },
+            opening_box_breakout_buffer_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.0,
+                guess: 0.25,
+            },
+            opening_box_midpoint_tolerance_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.5,
+                guess: 0.5,
+            },
+            opening_box_rejection_wick_buffer_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.0,
+                guess: 0.25,
+            },
+            opening_box_max_retest_bars: OptimizationIntegerRange { min: 4, max: 40, guess: 20 },
+            short_window: OptimizationIntegerRange { min: 4, max: 12, guess: 8 },
+            long_window: OptimizationIntegerRange { min: 8, max: 24, guess: 16 },
+            stop_loss_points: OptimizationFloatRange { min: 4.0, max: 12.0, guess: 8.0 },
+            reward_multiple: OptimizationFloatRange { min: 0.75, max: 2.25, guess: 1.5 },
+        }
+    }
+
+    fn sample_optimizer_bars() -> Vec<Bar> {
+        let root = ContractRoot::Mnq;
+        let start = Utc.with_ymd_and_hms(2025, 10, 20, 14, 30, 0).unwrap();
+
+        (0..160)
+            .map(|index| {
+                let timestamp = start + Duration::days(index);
+                let base = 20_000.0 + index as f64;
+                Bar {
+                    instrument: InstrumentId::Continuous(root),
+                    root,
+                    timeframe: Timeframe::OneMinute,
+                    timestamp,
+                    open: base,
+                    high: base + 2.0,
+                    low: base - 2.0,
+                    close: base + ((index % 3) as f64 - 1.0),
+                    volume: 1_000 + index as u64,
+                }
+            })
+            .collect()
+    }
+
+    fn sample_optimizer_snapshot(
+        bars: &[Bar],
+        objective: OptimizationObjective,
+    ) -> OptimizationSessionSnapshot {
+        let request = HistoricalDataRequest {
+            root: ContractRoot::Mnq,
+            timeframe: Timeframe::OneMinute,
+            start: bars.first().map(|bar| bar.timestamp).expect("sample bars"),
+            end: bars.last().map(|bar| bar.timestamp).expect("sample bars"),
+        };
+        let search_space = sample_search_space(objective);
+        let generation_budget = search_space.candidate_budget.count();
+        let (training, validation, test) =
+            walk_forward_windows(bars, &request, search_space.walk_forward_training_percent)
+                .expect("sample walk-forward windows");
+
+        OptimizationSessionSnapshot {
+            status: OptimizationSessionStatus::Paused,
+            root: request.root.as_str().to_string(),
+            timeframe: request.timeframe.label().to_string(),
+            request_start: request.start,
+            request_end: request.end,
+            search_space,
+            simulation_settings: SimulationSettings::default(),
+            optimization_window: training.window,
+            validation_window: validation.window,
+            test_window: test.window,
+            generation: 1,
+            generation_budget,
+            generation_progress: 1,
+            total_evaluations: 1,
+            evaluations_per_second: 0.0,
+            survivor_budget: 1,
+            current_phase: "validation".to_string(),
+            latest_status: "loaded".to_string(),
+            incumbent: Some(sample_candidate(ReplayStrategyConfig::FairValueGap(
+                FairValueGapConfig::default(),
+            ))),
+            elite_candidates: Vec::new(),
+            convergence: vec![OptimizationGenerationPoint {
+                generation: 1,
+                best_validation_score: 1.0,
+                median_validation_score: 1.0,
+                best_validation_objective: 1.0,
+                incumbent_validation_score: 1.0,
+            }],
+        }
+    }
+
+    fn sample_candidate(config: ReplayStrategyConfig) -> OptimizationCandidate {
+        OptimizationCandidate {
+            training_rank: 1,
+            config,
+            score: 1.0,
+            validation_score: 1.0,
+            objective_value: 1.0,
+            validation_objective_value: 1.0,
+            realized_pnl: 1.0,
+            gross_realized_pnl: 1.0,
+            commissions_paid: 0.0,
+            max_drawdown: 0.0,
+            closed_trades: 1,
+            generated_signals: 1,
+            blocked_signals: 0,
+            win_rate: 100.0,
+            payoff_ratio: 1.0,
+            profit_factor: 1.0,
+            expectancy: 1.0,
+            average_trade_net_pnl: 1.0,
+            saved_run_name: "saved".to_string(),
+            validation_run_name: "validation".to_string(),
+            test_run_name: "test".to_string(),
+            dominant_blocker: None,
+            raw_signal_count: 1,
+            validation_raw_signal_count: 1,
+            test_raw_signal_count: 1,
+            recent_signals: Vec::new(),
+            validation_recent_signals: Vec::new(),
+            test_recent_signals: Vec::new(),
+            trade_preview: Vec::new(),
+            validation_trade_preview: Vec::new(),
+            test_trade_preview: Vec::new(),
+            validation_realized_pnl: 1.0,
+            validation_gross_realized_pnl: 1.0,
+            validation_commissions_paid: 0.0,
+            validation_max_drawdown: 0.0,
+            validation_closed_trades: 1,
+            validation_generated_signals: 1,
+            validation_blocked_signals: 0,
+            validation_win_rate: 100.0,
+            validation_payoff_ratio: 1.0,
+            validation_profit_factor: 1.0,
+            validation_expectancy: 1.0,
+            validation_average_trade_net_pnl: 1.0,
+            validation_dominant_blocker: None,
+            validation_slice_count: 1,
+            validation_supporting_slices: 1,
+            validation_weak_slices: 0,
+            validation_stability_score: 1.0,
+            validation_best_slice_value: 1.0,
+            validation_worst_slice_value: 1.0,
+            min_validation_closed_trades: 1,
+            validation_trade_floor_met: true,
+            test_objective_value: 1.0,
+            test_realized_pnl: 1.0,
+            test_gross_realized_pnl: 1.0,
+            test_commissions_paid: 0.0,
+            test_max_drawdown: 0.0,
+            test_closed_trades: 1,
+            test_generated_signals: 1,
+            test_blocked_signals: 0,
+            test_win_rate: 100.0,
+            test_payoff_ratio: 1.0,
+            test_profit_factor: 1.0,
+            test_expectancy: 1.0,
+            test_average_trade_net_pnl: 1.0,
+            test_dominant_blocker: None,
+        }
+    }
+
+    fn sample_backtest_config() -> tradebot_backtest::BacktestConfig {
+        tradebot_backtest::BacktestConfig {
+            risk_rules: PropRuleSettings {
+                max_contracts: 1,
+                daily_loss_limit: 500.0,
+                flatten_deadline_utc: NaiveTime::from_hms_opt(20, 0, 0).unwrap(),
+                manual_ack_required: false,
+                enforce_account_guards: true,
+                enforce_flatten_deadline: true,
+                require_delivery_channel: false,
+            },
+            channels: Vec::new(),
+            roll_days_before_expiry: 3,
+            simulation_settings: SimulationSettings {
+                execution_mode: ReplayExecutionMode::VisualStrategyOnly,
+                ..SimulationSettings::default()
+            },
+        }
+    }
+
+    fn temporary_sqlite_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "tradebot-{label}-{}-{}.sqlite",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ))
     }
 }

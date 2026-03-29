@@ -1,5 +1,6 @@
 use tradebot_domain::SignalSide;
-use tradebot_strategy_sdk::FairValueGapConfig;
+
+use crate::strategy_form::ReplayStrategyConfig;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReplaySignalMarker {
@@ -11,8 +12,8 @@ pub struct ReplaySignalMarker {
 pub struct ReplayCompareOverlay {
     pub base_label: String,
     pub candidate_label: String,
-    pub base_config: FairValueGapConfig,
-    pub candidate_config: FairValueGapConfig,
+    pub base_config: ReplayStrategyConfig,
+    pub candidate_config: ReplayStrategyConfig,
     pub base_signals: Vec<ReplaySignalMarker>,
     pub candidate_signals: Vec<ReplaySignalMarker>,
 }
@@ -21,8 +22,8 @@ pub struct ReplayCompareOverlay {
 pub(crate) struct ReplayCompareRequest {
     pub(crate) base_label: String,
     pub(crate) candidate_label: String,
-    pub(crate) base_config: FairValueGapConfig,
-    pub(crate) candidate_config: FairValueGapConfig,
+    pub(crate) base_config: ReplayStrategyConfig,
+    pub(crate) candidate_config: ReplayStrategyConfig,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -57,8 +58,8 @@ impl ReplayCompareState {
         &mut self,
         base_label: impl Into<String>,
         candidate_label: impl Into<String>,
-        base_config: FairValueGapConfig,
-        candidate_config: FairValueGapConfig,
+        base_config: ReplayStrategyConfig,
+        candidate_config: ReplayStrategyConfig,
     ) {
         self.enabled = false;
         self.overlay = None;

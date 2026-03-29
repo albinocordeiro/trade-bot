@@ -20,6 +20,19 @@ pub struct Signal {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StrategyDecision {
+    pub signal: Signal,
+    pub stop_loss: Option<f64>,
+    pub take_profit: Option<f64>,
+}
+
+impl StrategyDecision {
+    pub fn from_signal(signal: Signal) -> Self {
+        Self { signal, stop_loss: None, take_profit: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TradeRecommendation {
     pub signal: Signal,
     pub tradable_contract: ContractId,

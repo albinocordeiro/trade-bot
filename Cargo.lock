@@ -2556,9 +2556,11 @@ dependencies = [
 name = "tradebot-strategy-sdk"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "chrono",
  "chrono-tz",
  "serde",
+ "serde_json",
  "tradebot-domain",
 ]
 
@@ -2570,6 +2572,8 @@ dependencies = [
  "chrono",
  "crossterm 0.28.1",
  "ratatui",
+ "serde",
+ "serde_json",
  "tradebot-backtest",
  "tradebot-domain",
  "tradebot-engine",

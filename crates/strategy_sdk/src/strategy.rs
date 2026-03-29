@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use tradebot_domain::{Bar, ContractId, RiskSnapshot, Signal, SignalSide};
+use tradebot_domain::{Bar, ContractId, RiskSnapshot, SignalSide, StrategyDecision};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StrategyContext {
@@ -33,9 +33,26 @@ pub enum FairValueGapOverlayKind {
 
 pub trait Strategy {
     fn name(&self) -> &'static str;
-    fn on_bar(&mut self, context: &StrategyContext, bar: &Bar) -> Option<Signal>;
+    fn on_bar(&mut self, context: &StrategyContext, bar: &Bar) -> Option<StrategyDecision>;
 
     fn overlay_snapshot(&self) -> StrategyOverlaySnapshot {
         StrategyOverlaySnapshot::default()
+    }
+}
+
+impl<T> Strategy for Box<T>
+where
+    T: Strategy + ?Sized,
+{
+    fn name(&self) -> &'static str {
+        (**self).name()
+    }
+
+    fn on_bar(&mut self, context: &StrategyContext, bar: &Bar) -> Option<StrategyDecision> {
+        (**self).on_bar(context, bar)
+    }
+
+    fn overlay_snapshot(&self) -> StrategyOverlaySnapshot {
+        (**self).overlay_snapshot()
     }
 }

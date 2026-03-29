@@ -44,16 +44,20 @@ impl SignalPipeline {
         };
 
         // Keep the strategy pure with respect to market structure.
-        let Some(signal) = strategy.on_bar(&context, bar) else {
+        let Some(decision) = strategy.on_bar(&context, bar) else {
             return Ok(None);
         };
 
-        let (stop_loss, take_profit) =
-            simulated_exit_levels(bar.close, signal.side, simulation_settings);
+        let stop_loss = decision
+            .stop_loss
+            .or_else(|| simulated_stop_loss(bar.close, decision.signal.side, simulation_settings));
+        let take_profit = decision.take_profit.or_else(|| {
+            simulated_take_profit(bar.close, decision.signal.side, simulation_settings)
+        });
 
         // Map the continuous research signal onto the current tradable contract at the boundary.
         let recommendation = TradeRecommendation {
-            signal,
+            signal: decision.signal,
             tradable_contract: contract_chain.front_month,
             entry_reference: bar.close,
             stop_loss,
@@ -80,27 +84,32 @@ impl SignalPipeline {
     }
 }
 
-fn simulated_exit_levels(
+fn simulated_stop_loss(
     entry_reference: f64,
     side: SignalSide,
     settings: &SimulationSettings,
-) -> (Option<f64>, Option<f64>) {
-    let stop_loss = if settings.stop_loss_points > 0.0 {
+) -> Option<f64> {
+    if settings.stop_loss_points > 0.0 {
         Some(match side {
             SignalSide::Long => entry_reference - settings.stop_loss_points,
             SignalSide::Short => entry_reference + settings.stop_loss_points,
         })
     } else {
         None
-    };
-    let take_profit = if settings.take_profit_points > 0.0 {
+    }
+}
+
+fn simulated_take_profit(
+    entry_reference: f64,
+    side: SignalSide,
+    settings: &SimulationSettings,
+) -> Option<f64> {
+    if settings.take_profit_points > 0.0 {
         Some(match side {
             SignalSide::Long => entry_reference + settings.take_profit_points,
             SignalSide::Short => entry_reference - settings.take_profit_points,
         })
     } else {
         None
-    };
-
-    (stop_loss, take_profit)
+    }
 }

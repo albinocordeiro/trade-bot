@@ -1,12 +1,12 @@
 use crate::{
     FairValueGapOverlay, FairValueGapOverlayKind, Strategy, StrategyContext,
-    StrategyOverlaySnapshot,
+    StrategyOverlaySnapshot, TradeManagementConfig,
 };
 use chrono::NaiveTime;
 use chrono_tz::America::New_York;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use tradebot_domain::{Bar, Signal, SignalSide, Timeframe};
+use tradebot_domain::{Bar, Signal, SignalSide, StrategyDecision, Timeframe};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +43,8 @@ pub struct FairValueGapConfig {
     pub confirmation_timeframe_minutes: usize,
     pub entry_window_start_et: NaiveTime,
     pub entry_window_end_et: NaiveTime,
+    #[serde(default)]
+    pub trade_management: TradeManagementConfig,
 }
 
 impl Default for FairValueGapConfig {
@@ -57,6 +59,7 @@ impl Default for FairValueGapConfig {
             confirmation_timeframe_minutes: 1,
             entry_window_start_et: NaiveTime::from_hms_opt(9, 30, 0).expect("valid default time"),
             entry_window_end_et: NaiveTime::from_hms_opt(11, 0, 0).expect("valid default time"),
+            trade_management: TradeManagementConfig::default(),
         }
     }
 }
@@ -342,7 +345,7 @@ impl Strategy for FairValueGapStrategy {
         }
     }
 
-    fn on_bar(&mut self, _context: &StrategyContext, bar: &Bar) -> Option<Signal> {
+    fn on_bar(&mut self, _context: &StrategyContext, bar: &Bar) -> Option<StrategyDecision> {
         self.ensure_timeframes(bar.timeframe);
 
         // Confirmation runs first so a completed setup bar cannot both create a new FVG and
@@ -362,7 +365,11 @@ impl Strategy for FairValueGapStrategy {
             self.ingest_setup_bar(setup_bar);
         }
 
-        signal
+        signal.map(|signal| {
+            let (stop_loss, take_profit) =
+                self.config.trade_management.exit_levels(bar.close, signal.side);
+            StrategyDecision { signal, stop_loss, take_profit }
+        })
     }
 
     fn overlay_snapshot(&self) -> StrategyOverlaySnapshot {
@@ -790,9 +797,9 @@ mod tests {
             .on_bar(&context, &bar(3, 109.0, 109.0, 101.0, 104.0))
             .expect("expected a long FVG retest");
 
-        assert_eq!(signal.side, SignalSide::Long);
-        assert!(signal.rationale.contains("setup=1m"));
-        assert!(signal.rationale.contains("confirm=1m"));
+        assert_eq!(signal.signal.side, SignalSide::Long);
+        assert!(signal.signal.rationale.contains("setup=1m"));
+        assert!(signal.signal.rationale.contains("confirm=1m"));
     }
 
     #[test]
@@ -840,10 +847,10 @@ mod tests {
         }
 
         let signal = signal.expect("expected a lower-timeframe confirmation signal");
-        assert_eq!(signal.side, SignalSide::Long);
-        assert!(signal.rationale.contains("setup=5m"));
-        assert!(signal.rationale.contains("confirm=1m"));
-        assert!(signal.rationale.contains("directional confirmation"));
+        assert_eq!(signal.signal.side, SignalSide::Long);
+        assert!(signal.signal.rationale.contains("setup=5m"));
+        assert!(signal.signal.rationale.contains("confirm=1m"));
+        assert!(signal.signal.rationale.contains("directional confirmation"));
     }
 
     #[test]
@@ -907,7 +914,7 @@ mod tests {
             .on_bar(&context, &bar_at(14, 30, 104.0, 104.5, 101.0, 103.8))
             .expect("entry should be allowed once the ET window opens");
 
-        assert_eq!(signal.side, SignalSide::Long);
+        assert_eq!(signal.signal.side, SignalSide::Long);
     }
 
     #[test]
@@ -932,9 +939,9 @@ mod tests {
             .on_bar(&context, &bar(5, 103.9, 104.2, 103.0, 103.2))
             .expect("expected a short IFVG retest after inversion");
 
-        assert_eq!(signal.side, SignalSide::Short);
-        assert!(signal.rationale.contains("ifvg_retest"));
-        assert!(signal.rationale.contains("original=long"));
+        assert_eq!(signal.signal.side, SignalSide::Short);
+        assert!(signal.signal.rationale.contains("ifvg_retest"));
+        assert!(signal.signal.rationale.contains("original=long"));
     }
 
     #[test]
@@ -988,9 +995,9 @@ mod tests {
             .on_bar(&context, &bar(19, 103.0, 105.6, 102.8, 105.4))
             .expect("expected a long entry once the secondary IFVG closes beyond its edge");
 
-        assert_eq!(signal.side, SignalSide::Long);
-        assert!(signal.rationale.contains("primary_respect_secondary_ifvg"));
-        assert!(signal.rationale.contains("continuation close beyond edge"));
+        assert_eq!(signal.signal.side, SignalSide::Long);
+        assert!(signal.signal.rationale.contains("primary_respect_secondary_ifvg"));
+        assert!(signal.signal.rationale.contains("continuation close beyond edge"));
     }
 
     fn strategy_context() -> StrategyContext {

@@ -4,7 +4,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use tradebot_backtest::BacktestReport;
 use tradebot_domain::{
-    Bar, ContractRoot, InstrumentId, NotificationMessage, NotificationReceipt, SignalCardPayload,
+    Bar, ContractRoot, InstrumentId, NotificationMessage, NotificationReceipt,
+    PaperTradingEventLevel, PaperTradingProvider, PaperTradingSessionStatus, SignalCardPayload,
     SimulationSettings, Timeframe,
 };
 use tradebot_engine::{HistoricalDataRequest, HistoricalDataSource};
@@ -32,9 +33,118 @@ pub struct StoredRunSummary {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct StoredOptimizedStrategyResult {
+    pub recorded_at: String,
+    pub strategy_name: String,
+    pub strategy_signature: String,
+    pub strategy_config_json: String,
+    pub simulation_settings_json: String,
+    pub optimization_mode: String,
+    pub optimization_objective: String,
+    pub root: String,
+    pub timeframe: String,
+    pub test_start_at: String,
+    pub test_end_at: String,
+    pub validation_score: f64,
+    pub validation_objective_value: f64,
+    pub test_objective_value: f64,
+    pub test_realized_pnl: f64,
+    pub test_gross_realized_pnl: f64,
+    pub test_commissions_paid: f64,
+    pub test_max_drawdown: f64,
+    pub test_closed_trades: usize,
+    pub test_generated_signals: usize,
+    pub test_blocked_signals: usize,
+    pub test_win_rate: f64,
+    pub test_profit_factor: f64,
+    pub test_expectancy: f64,
+    pub test_average_trade_net_pnl: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptimizedStrategyResultRecord {
+    pub strategy_name: String,
+    pub strategy_signature: String,
+    pub strategy_config_json: String,
+    pub simulation_settings_json: String,
+    pub optimization_mode: String,
+    pub optimization_objective: String,
+    pub root: String,
+    pub timeframe: String,
+    pub test_start_at: String,
+    pub test_end_at: String,
+    pub validation_score: f64,
+    pub validation_objective_value: f64,
+    pub test_objective_value: f64,
+    pub test_realized_pnl: f64,
+    pub test_gross_realized_pnl: f64,
+    pub test_commissions_paid: f64,
+    pub test_max_drawdown: f64,
+    pub test_closed_trades: usize,
+    pub test_generated_signals: usize,
+    pub test_blocked_signals: usize,
+    pub test_win_rate: f64,
+    pub test_profit_factor: f64,
+    pub test_expectancy: f64,
+    pub test_average_trade_net_pnl: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredPaperTradingSession {
+    pub id: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub status: PaperTradingSessionStatus,
+    pub provider: PaperTradingProvider,
+    pub market_data_source: String,
+    pub strategy_name: String,
+    pub strategy_signature: String,
+    pub strategy_config_json: String,
+    pub simulation_settings_json: String,
+    pub optimization_mode: String,
+    pub optimization_objective: String,
+    pub root: String,
+    pub timeframe: String,
+    pub selected_recorded_at: String,
+    pub selected_test_start_at: String,
+    pub selected_test_end_at: String,
+    pub started_at: Option<String>,
+    pub stopped_at: Option<String>,
+    pub latest_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperTradingSessionRecord {
+    pub status: PaperTradingSessionStatus,
+    pub provider: PaperTradingProvider,
+    pub market_data_source: String,
+    pub strategy_name: String,
+    pub strategy_signature: String,
+    pub strategy_config_json: String,
+    pub simulation_settings_json: String,
+    pub optimization_mode: String,
+    pub optimization_objective: String,
+    pub root: String,
+    pub timeframe: String,
+    pub selected_recorded_at: String,
+    pub selected_test_start_at: String,
+    pub selected_test_end_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredPaperTradingSessionEvent {
+    pub session_id: i64,
+    pub recorded_at: String,
+    pub level: PaperTradingEventLevel,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct OperatorSnapshot {
     pub last_run: Option<StoredRunSummary>,
     pub recent_runs: Vec<StoredRunSummary>,
+    pub strategy_leaderboard: Vec<StoredOptimizedStrategyResult>,
+    pub paper_trading_sessions: Vec<StoredPaperTradingSession>,
     pub signal_cards: Vec<StoredSignalCard>,
     pub stored_market_events: usize,
 }
@@ -435,6 +545,460 @@ impl SqliteRepository {
             .map_err(Into::into)
     }
 
+    pub fn upsert_optimized_strategy_result(
+        &self,
+        record: &OptimizedStrategyResultRecord,
+    ) -> Result<StoredOptimizedStrategyResult> {
+        let recorded_at = Utc::now().to_rfc3339();
+        self.connection.execute(
+            r#"
+            INSERT INTO optimized_strategy_results (
+                recorded_at, strategy_name, strategy_signature, strategy_config_json,
+                simulation_settings_json, optimization_mode, optimization_objective,
+                root, timeframe, test_start_at, test_end_at,
+                validation_score, validation_objective_value, test_objective_value,
+                test_realized_pnl, test_gross_realized_pnl, test_commissions_paid, test_max_drawdown,
+                test_closed_trades, test_generated_signals, test_blocked_signals,
+                test_win_rate, test_profit_factor, test_expectancy, test_average_trade_net_pnl
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+            ON CONFLICT(
+                strategy_signature, simulation_settings_json, root, timeframe, test_start_at, test_end_at
+            ) DO UPDATE SET
+                recorded_at = excluded.recorded_at,
+                strategy_name = excluded.strategy_name,
+                strategy_config_json = excluded.strategy_config_json,
+                optimization_mode = excluded.optimization_mode,
+                optimization_objective = excluded.optimization_objective,
+                validation_score = excluded.validation_score,
+                validation_objective_value = excluded.validation_objective_value,
+                test_objective_value = excluded.test_objective_value,
+                test_realized_pnl = excluded.test_realized_pnl,
+                test_gross_realized_pnl = excluded.test_gross_realized_pnl,
+                test_commissions_paid = excluded.test_commissions_paid,
+                test_max_drawdown = excluded.test_max_drawdown,
+                test_closed_trades = excluded.test_closed_trades,
+                test_generated_signals = excluded.test_generated_signals,
+                test_blocked_signals = excluded.test_blocked_signals,
+                test_win_rate = excluded.test_win_rate,
+                test_profit_factor = excluded.test_profit_factor,
+                test_expectancy = excluded.test_expectancy,
+                test_average_trade_net_pnl = excluded.test_average_trade_net_pnl
+            "#,
+            params![
+                recorded_at,
+                record.strategy_name,
+                record.strategy_signature,
+                record.strategy_config_json,
+                record.simulation_settings_json,
+                record.optimization_mode,
+                record.optimization_objective,
+                record.root,
+                record.timeframe,
+                record.test_start_at,
+                record.test_end_at,
+                record.validation_score,
+                record.validation_objective_value,
+                record.test_objective_value,
+                record.test_realized_pnl,
+                record.test_gross_realized_pnl,
+                record.test_commissions_paid,
+                record.test_max_drawdown,
+                record.test_closed_trades as i64,
+                record.test_generated_signals as i64,
+                record.test_blocked_signals as i64,
+                record.test_win_rate,
+                record.test_profit_factor,
+                record.test_expectancy,
+                record.test_average_trade_net_pnl,
+            ],
+        )?;
+
+        Ok(StoredOptimizedStrategyResult {
+            recorded_at,
+            strategy_name: record.strategy_name.clone(),
+            strategy_signature: record.strategy_signature.clone(),
+            strategy_config_json: record.strategy_config_json.clone(),
+            simulation_settings_json: record.simulation_settings_json.clone(),
+            optimization_mode: record.optimization_mode.clone(),
+            optimization_objective: record.optimization_objective.clone(),
+            root: record.root.clone(),
+            timeframe: record.timeframe.clone(),
+            test_start_at: record.test_start_at.clone(),
+            test_end_at: record.test_end_at.clone(),
+            validation_score: record.validation_score,
+            validation_objective_value: record.validation_objective_value,
+            test_objective_value: record.test_objective_value,
+            test_realized_pnl: record.test_realized_pnl,
+            test_gross_realized_pnl: record.test_gross_realized_pnl,
+            test_commissions_paid: record.test_commissions_paid,
+            test_max_drawdown: record.test_max_drawdown,
+            test_closed_trades: record.test_closed_trades,
+            test_generated_signals: record.test_generated_signals,
+            test_blocked_signals: record.test_blocked_signals,
+            test_win_rate: record.test_win_rate,
+            test_profit_factor: record.test_profit_factor,
+            test_expectancy: record.test_expectancy,
+            test_average_trade_net_pnl: record.test_average_trade_net_pnl,
+        })
+    }
+
+    pub fn load_top_optimized_strategy_results(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<StoredOptimizedStrategyResult>> {
+        let mut statement = self.connection.prepare(
+            r#"
+            SELECT
+                recorded_at, strategy_name, strategy_signature, strategy_config_json,
+                simulation_settings_json, optimization_mode, optimization_objective,
+                root, timeframe, test_start_at, test_end_at,
+                validation_score, validation_objective_value, test_objective_value,
+                test_realized_pnl, test_gross_realized_pnl, test_commissions_paid, test_max_drawdown,
+                test_closed_trades, test_generated_signals, test_blocked_signals,
+                test_win_rate, test_profit_factor, test_expectancy, test_average_trade_net_pnl
+            FROM optimized_strategy_results
+            ORDER BY test_realized_pnl DESC, test_profit_factor DESC, validation_score DESC, recorded_at DESC
+            LIMIT ?1
+            "#,
+        )?;
+
+        statement
+            .query_map(params![limit as i64], |row| {
+                Ok(StoredOptimizedStrategyResult {
+                    recorded_at: row.get(0)?,
+                    strategy_name: row.get(1)?,
+                    strategy_signature: row.get(2)?,
+                    strategy_config_json: row.get(3)?,
+                    simulation_settings_json: row.get(4)?,
+                    optimization_mode: row.get(5)?,
+                    optimization_objective: row.get(6)?,
+                    root: row.get(7)?,
+                    timeframe: row.get(8)?,
+                    test_start_at: row.get(9)?,
+                    test_end_at: row.get(10)?,
+                    validation_score: row.get(11)?,
+                    validation_objective_value: row.get(12)?,
+                    test_objective_value: row.get(13)?,
+                    test_realized_pnl: row.get(14)?,
+                    test_gross_realized_pnl: row.get(15)?,
+                    test_commissions_paid: row.get(16)?,
+                    test_max_drawdown: row.get(17)?,
+                    test_closed_trades: row.get::<_, i64>(18)? as usize,
+                    test_generated_signals: row.get::<_, i64>(19)? as usize,
+                    test_blocked_signals: row.get::<_, i64>(20)? as usize,
+                    test_win_rate: row.get(21)?,
+                    test_profit_factor: row.get(22)?,
+                    test_expectancy: row.get(23)?,
+                    test_average_trade_net_pnl: row.get(24)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn load_optimized_strategy_result_by_signature(
+        &self,
+        strategy_signature: &str,
+    ) -> Result<Option<StoredOptimizedStrategyResult>> {
+        self.connection
+            .query_row(
+                r#"
+                SELECT
+                    recorded_at, strategy_name, strategy_signature, strategy_config_json,
+                    simulation_settings_json, optimization_mode, optimization_objective,
+                    root, timeframe, test_start_at, test_end_at,
+                    validation_score, validation_objective_value, test_objective_value,
+                    test_realized_pnl, test_gross_realized_pnl, test_commissions_paid, test_max_drawdown,
+                    test_closed_trades, test_generated_signals, test_blocked_signals,
+                    test_win_rate, test_profit_factor, test_expectancy, test_average_trade_net_pnl
+                FROM optimized_strategy_results
+                WHERE strategy_signature = ?1
+                ORDER BY recorded_at DESC
+                LIMIT 1
+                "#,
+                params![strategy_signature],
+                |row| {
+                    Ok(StoredOptimizedStrategyResult {
+                        recorded_at: row.get(0)?,
+                        strategy_name: row.get(1)?,
+                        strategy_signature: row.get(2)?,
+                        strategy_config_json: row.get(3)?,
+                        simulation_settings_json: row.get(4)?,
+                        optimization_mode: row.get(5)?,
+                        optimization_objective: row.get(6)?,
+                        root: row.get(7)?,
+                        timeframe: row.get(8)?,
+                        test_start_at: row.get(9)?,
+                        test_end_at: row.get(10)?,
+                        validation_score: row.get(11)?,
+                        validation_objective_value: row.get(12)?,
+                        test_objective_value: row.get(13)?,
+                        test_realized_pnl: row.get(14)?,
+                        test_gross_realized_pnl: row.get(15)?,
+                        test_commissions_paid: row.get(16)?,
+                        test_max_drawdown: row.get(17)?,
+                        test_closed_trades: row.get::<_, i64>(18)? as usize,
+                        test_generated_signals: row.get::<_, i64>(19)? as usize,
+                        test_blocked_signals: row.get::<_, i64>(20)? as usize,
+                        test_win_rate: row.get(21)?,
+                        test_profit_factor: row.get(22)?,
+                        test_expectancy: row.get(23)?,
+                        test_average_trade_net_pnl: row.get(24)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn create_paper_trading_session(
+        &self,
+        record: &PaperTradingSessionRecord,
+    ) -> Result<StoredPaperTradingSession> {
+        let created_at = Utc::now().to_rfc3339();
+        let updated_at = created_at.clone();
+        let started_at = if record.status == PaperTradingSessionStatus::Running {
+            Some(created_at.clone())
+        } else {
+            None
+        };
+        let stopped_at = if record.status == PaperTradingSessionStatus::Stopped {
+            Some(created_at.clone())
+        } else {
+            None
+        };
+
+        self.connection.execute(
+            r#"
+            INSERT INTO paper_trading_sessions (
+                created_at, updated_at, status, provider, market_data_source,
+                strategy_name, strategy_signature, strategy_config_json, simulation_settings_json,
+                optimization_mode, optimization_objective, root, timeframe,
+                selected_recorded_at, selected_test_start_at, selected_test_end_at,
+                started_at, stopped_at, latest_error
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            "#,
+            params![
+                created_at,
+                updated_at,
+                record.status.as_str(),
+                record.provider.as_str(),
+                record.market_data_source,
+                record.strategy_name,
+                record.strategy_signature,
+                record.strategy_config_json,
+                record.simulation_settings_json,
+                record.optimization_mode,
+                record.optimization_objective,
+                record.root,
+                record.timeframe,
+                record.selected_recorded_at,
+                record.selected_test_start_at,
+                record.selected_test_end_at,
+                started_at,
+                stopped_at,
+                Option::<String>::None,
+            ],
+        )?;
+        let session_id = self.connection.last_insert_rowid();
+
+        self.load_paper_trading_session(session_id)?
+            .ok_or_else(|| anyhow::anyhow!("paper trading session {session_id} was not persisted"))
+    }
+
+    pub fn load_recent_paper_trading_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<StoredPaperTradingSession>> {
+        let mut statement = self.connection.prepare(
+            r#"
+            SELECT
+                id, created_at, updated_at, status, provider, market_data_source,
+                strategy_name, strategy_signature, strategy_config_json, simulation_settings_json,
+                optimization_mode, optimization_objective, root, timeframe,
+                selected_recorded_at, selected_test_start_at, selected_test_end_at,
+                started_at, stopped_at, latest_error
+            FROM paper_trading_sessions
+            ORDER BY id DESC
+            LIMIT ?1
+            "#,
+        )?;
+
+        statement
+            .query_map(params![limit as i64], |row| {
+                let status = parse_paper_trading_session_status(&row.get::<_, String>(3)?)?;
+                let provider = parse_paper_trading_provider(&row.get::<_, String>(4)?)?;
+
+                Ok(StoredPaperTradingSession {
+                    id: row.get(0)?,
+                    created_at: row.get(1)?,
+                    updated_at: row.get(2)?,
+                    status,
+                    provider,
+                    market_data_source: row.get(5)?,
+                    strategy_name: row.get(6)?,
+                    strategy_signature: row.get(7)?,
+                    strategy_config_json: row.get(8)?,
+                    simulation_settings_json: row.get(9)?,
+                    optimization_mode: row.get(10)?,
+                    optimization_objective: row.get(11)?,
+                    root: row.get(12)?,
+                    timeframe: row.get(13)?,
+                    selected_recorded_at: row.get(14)?,
+                    selected_test_start_at: row.get(15)?,
+                    selected_test_end_at: row.get(16)?,
+                    started_at: row.get(17)?,
+                    stopped_at: row.get(18)?,
+                    latest_error: row.get(19)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn load_paper_trading_session(
+        &self,
+        session_id: i64,
+    ) -> Result<Option<StoredPaperTradingSession>> {
+        self.connection
+            .query_row(
+                r#"
+                SELECT
+                    id, created_at, updated_at, status, provider, market_data_source,
+                    strategy_name, strategy_signature, strategy_config_json, simulation_settings_json,
+                    optimization_mode, optimization_objective, root, timeframe,
+                    selected_recorded_at, selected_test_start_at, selected_test_end_at,
+                    started_at, stopped_at, latest_error
+                FROM paper_trading_sessions
+                WHERE id = ?1
+                "#,
+                params![session_id],
+                |row| {
+                    let status = parse_paper_trading_session_status(&row.get::<_, String>(3)?)?;
+                    let provider = parse_paper_trading_provider(&row.get::<_, String>(4)?)?;
+
+                    Ok(StoredPaperTradingSession {
+                        id: row.get(0)?,
+                        created_at: row.get(1)?,
+                        updated_at: row.get(2)?,
+                        status,
+                        provider,
+                        market_data_source: row.get(5)?,
+                        strategy_name: row.get(6)?,
+                        strategy_signature: row.get(7)?,
+                        strategy_config_json: row.get(8)?,
+                        simulation_settings_json: row.get(9)?,
+                        optimization_mode: row.get(10)?,
+                        optimization_objective: row.get(11)?,
+                        root: row.get(12)?,
+                        timeframe: row.get(13)?,
+                        selected_recorded_at: row.get(14)?,
+                        selected_test_start_at: row.get(15)?,
+                        selected_test_end_at: row.get(16)?,
+                        started_at: row.get(17)?,
+                        stopped_at: row.get(18)?,
+                        latest_error: row.get(19)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn update_paper_trading_session_status(
+        &self,
+        session_id: i64,
+        status: PaperTradingSessionStatus,
+        latest_error: Option<&str>,
+    ) -> Result<Option<StoredPaperTradingSession>> {
+        let updated_at = Utc::now().to_rfc3339();
+        let started_at = if status == PaperTradingSessionStatus::Running {
+            Some(updated_at.clone())
+        } else {
+            None
+        };
+        let stopped_at = if matches!(
+            status,
+            PaperTradingSessionStatus::Stopped | PaperTradingSessionStatus::Failed
+        ) {
+            Some(updated_at.clone())
+        } else {
+            None
+        };
+
+        self.connection.execute(
+            r#"
+            UPDATE paper_trading_sessions
+            SET
+                updated_at = ?2,
+                status = ?3,
+                started_at = COALESCE(started_at, ?4),
+                stopped_at = CASE
+                    WHEN ?5 IS NOT NULL THEN ?5
+                    ELSE stopped_at
+                END,
+                latest_error = ?6
+            WHERE id = ?1
+            "#,
+            params![session_id, updated_at, status.as_str(), started_at, stopped_at, latest_error,],
+        )?;
+
+        self.load_paper_trading_session(session_id)
+    }
+
+    pub fn record_paper_trading_session_event(
+        &self,
+        session_id: i64,
+        level: PaperTradingEventLevel,
+        message: &str,
+    ) -> Result<StoredPaperTradingSessionEvent> {
+        let recorded_at = Utc::now().to_rfc3339();
+        self.connection.execute(
+            r#"
+            INSERT INTO paper_trading_session_events (session_id, recorded_at, level, message)
+            VALUES (?1, ?2, ?3, ?4)
+            "#,
+            params![session_id, recorded_at, level.as_str(), message],
+        )?;
+
+        Ok(StoredPaperTradingSessionEvent {
+            session_id,
+            recorded_at,
+            level,
+            message: message.to_string(),
+        })
+    }
+
+    pub fn load_paper_trading_session_events(
+        &self,
+        session_id: i64,
+        limit: usize,
+    ) -> Result<Vec<StoredPaperTradingSessionEvent>> {
+        let mut statement = self.connection.prepare(
+            r#"
+            SELECT session_id, recorded_at, level, message
+            FROM paper_trading_session_events
+            WHERE session_id = ?1
+            ORDER BY id DESC
+            LIMIT ?2
+            "#,
+        )?;
+
+        statement
+            .query_map(params![session_id, limit as i64], |row| {
+                let level = parse_paper_trading_event_level(&row.get::<_, String>(2)?)?;
+
+                Ok(StoredPaperTradingSessionEvent {
+                    session_id: row.get(0)?,
+                    recorded_at: row.get(1)?,
+                    level,
+                    message: row.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     pub fn record_notification(
         &self,
         message: &NotificationMessage,
@@ -505,6 +1069,8 @@ impl SqliteRepository {
             )
             .ok();
         let recent_runs = self.load_recent_runs(10)?;
+        let strategy_leaderboard = self.load_top_optimized_strategy_results(3)?;
+        let paper_trading_sessions = self.load_recent_paper_trading_sessions(10)?;
 
         let signal_cards = {
             let mut statement = self.connection.prepare(
@@ -540,7 +1106,37 @@ impl SqliteRepository {
                 .query_row("SELECT COUNT(*) FROM market_events", [], |row| row.get::<_, i64>(0))?
                 as usize;
 
-        Ok(OperatorSnapshot { last_run, recent_runs, signal_cards, stored_market_events })
+        Ok(OperatorSnapshot {
+            last_run,
+            recent_runs,
+            strategy_leaderboard,
+            paper_trading_sessions,
+            signal_cards,
+            stored_market_events,
+        })
+    }
+
+    pub fn save_optimizer_state_json(&self, payload_json: &str) -> Result<()> {
+        self.connection.execute(
+            r#"
+            INSERT INTO optimizer_state (id, updated_at, payload_json)
+            VALUES (1, ?1, ?2)
+            ON CONFLICT(id) DO UPDATE SET
+                updated_at = excluded.updated_at,
+                payload_json = excluded.payload_json
+            "#,
+            params![Utc::now().to_rfc3339(), payload_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_optimizer_state_json(&self) -> Result<Option<String>> {
+        self.connection
+            .query_row("SELECT payload_json FROM optimizer_state WHERE id = 1", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(Into::into)
     }
 
     fn init(&self) -> Result<()> {
@@ -624,6 +1220,75 @@ impl SqliteRepository {
                 commissions_paid REAL NOT NULL,
                 realized_pnl REAL NOT NULL,
                 exit_reason TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS optimizer_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS optimized_strategy_results (
+                id INTEGER PRIMARY KEY,
+                recorded_at TEXT NOT NULL,
+                strategy_name TEXT NOT NULL,
+                strategy_signature TEXT NOT NULL,
+                strategy_config_json TEXT NOT NULL,
+                simulation_settings_json TEXT NOT NULL,
+                optimization_mode TEXT NOT NULL,
+                optimization_objective TEXT NOT NULL,
+                root TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                test_start_at TEXT NOT NULL,
+                test_end_at TEXT NOT NULL,
+                validation_score REAL NOT NULL,
+                validation_objective_value REAL NOT NULL DEFAULT 0.0,
+                test_objective_value REAL NOT NULL DEFAULT 0.0,
+                test_realized_pnl REAL NOT NULL,
+                test_gross_realized_pnl REAL NOT NULL DEFAULT 0.0,
+                test_commissions_paid REAL NOT NULL DEFAULT 0.0,
+                test_max_drawdown REAL NOT NULL DEFAULT 0.0,
+                test_closed_trades INTEGER NOT NULL DEFAULT 0,
+                test_generated_signals INTEGER NOT NULL DEFAULT 0,
+                test_blocked_signals INTEGER NOT NULL DEFAULT 0,
+                test_win_rate REAL NOT NULL DEFAULT 0.0,
+                test_profit_factor REAL NOT NULL DEFAULT 0.0,
+                test_expectancy REAL NOT NULL DEFAULT 0.0,
+                test_average_trade_net_pnl REAL NOT NULL DEFAULT 0.0,
+                UNIQUE (
+                    strategy_signature, simulation_settings_json, root, timeframe, test_start_at, test_end_at
+                )
+            );
+
+            CREATE TABLE IF NOT EXISTS paper_trading_sessions (
+                id INTEGER PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                market_data_source TEXT NOT NULL,
+                strategy_name TEXT NOT NULL,
+                strategy_signature TEXT NOT NULL,
+                strategy_config_json TEXT NOT NULL,
+                simulation_settings_json TEXT NOT NULL,
+                optimization_mode TEXT NOT NULL,
+                optimization_objective TEXT NOT NULL,
+                root TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                selected_recorded_at TEXT NOT NULL,
+                selected_test_start_at TEXT NOT NULL,
+                selected_test_end_at TEXT NOT NULL,
+                started_at TEXT,
+                stopped_at TEXT,
+                latest_error TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS paper_trading_session_events (
+                id INTEGER PRIMARY KEY,
+                session_id INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL,
+                level TEXT NOT NULL,
+                message TEXT NOT NULL
             );
             "#,
         )?;
@@ -722,17 +1387,51 @@ fn to_sql_error(error: chrono::ParseError) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
 }
 
+fn parse_paper_trading_provider(value: &str) -> rusqlite::Result<PaperTradingProvider> {
+    value.parse().map_err(|error: String| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        )
+    })
+}
+
+fn parse_paper_trading_session_status(value: &str) -> rusqlite::Result<PaperTradingSessionStatus> {
+    value.parse().map_err(|error: String| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        )
+    })
+}
+
+fn parse_paper_trading_event_level(value: &str) -> rusqlite::Result<PaperTradingEventLevel> {
+    value.parse().map_err(|error: String| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BacktestRunMetadata, SqliteRepository, StoredMarketBar};
+    use super::{
+        BacktestRunMetadata, OptimizedStrategyResultRecord, PaperTradingSessionRecord,
+        SqliteRepository, StoredMarketBar,
+    };
     use chrono::{TimeZone, Utc};
     use tradebot_backtest::{
         BacktestMetrics, BacktestReport, ExecutedRecommendation, ExecutedTrade, TradeQualityMetrics,
     };
     use tradebot_domain::{
         Bar, ContractId, ContractMonth, ContractRoot, DeliveryChannel, InstrumentId,
-        NotificationMessage, NotificationReceipt, PositionSide, RiskSnapshot, SignalCardPayload,
-        SignalSide, SimulationSettings, Timeframe,
+        NotificationMessage, NotificationReceipt, PaperTradingEventLevel, PaperTradingProvider,
+        PaperTradingSessionStatus, PositionSide, RiskSnapshot, SignalCardPayload, SignalSide,
+        SimulationSettings, Timeframe,
     };
     use tradebot_engine::HistoricalDataRequest;
 
@@ -848,6 +1547,8 @@ mod tests {
         assert_eq!(snapshot.stored_market_events, 1);
         assert!(snapshot.last_run.is_some());
         assert_eq!(snapshot.recent_runs.len(), 1);
+        assert!(snapshot.strategy_leaderboard.is_empty());
+        assert!(snapshot.paper_trading_sessions.is_empty());
         assert!(snapshot.signal_cards.is_empty());
         assert_eq!(trades.len(), 1);
         assert_eq!(trades[0].exit_reason, "reverse signal");
@@ -900,6 +1601,8 @@ mod tests {
         let snapshot = repository.load_operator_snapshot().unwrap();
 
         assert_eq!(snapshot.signal_cards.len(), 1);
+        assert!(snapshot.strategy_leaderboard.is_empty());
+        assert!(snapshot.paper_trading_sessions.is_empty());
         assert_eq!(snapshot.signal_cards[0].card.title, "MESH26 1m Bullish Setup");
         assert_eq!(snapshot.signal_cards[0].card.context_bars, vec![bar]);
     }
@@ -945,5 +1648,158 @@ mod tests {
         assert_eq!(loaded, vec![bar]);
         assert_eq!(range.unwrap().start, Utc.with_ymd_and_hms(2026, 3, 9, 14, 0, 0).unwrap());
         assert_eq!(repository.load_operator_snapshot().unwrap().stored_market_events, 1);
+    }
+
+    #[test]
+    fn stores_and_loads_optimizer_state_json() {
+        let repository = SqliteRepository::new(":memory:").unwrap();
+
+        assert!(repository.load_optimizer_state_json().unwrap().is_none());
+
+        repository
+            .save_optimizer_state_json("{\"generation\":3,\"incumbent\":\"fair_value_gap\"}")
+            .unwrap();
+
+        assert_eq!(
+            repository.load_optimizer_state_json().unwrap(),
+            Some("{\"generation\":3,\"incumbent\":\"fair_value_gap\"}".to_string())
+        );
+    }
+
+    #[test]
+    fn stores_and_ranks_optimized_strategy_results() {
+        let repository = SqliteRepository::new(":memory:").unwrap();
+
+        for (suffix, pnl) in
+            [("first", 125.0), ("second", 310.0), ("third", 220.0), ("fourth", 90.0)]
+        {
+            repository
+                .upsert_optimized_strategy_result(&OptimizedStrategyResultRecord {
+                    strategy_name: "moving_average_crossover".to_string(),
+                    strategy_signature: format!("signature-{suffix}"),
+                    strategy_config_json: format!("{{\"variant\":\"{suffix}\"}}"),
+                    simulation_settings_json: "{}".to_string(),
+                    optimization_mode: "Execution-aware".to_string(),
+                    optimization_objective: "Highest validation net PnL".to_string(),
+                    root: "MNQ".to_string(),
+                    timeframe: "1m".to_string(),
+                    test_start_at: "2026-01-01T14:00:00Z".to_string(),
+                    test_end_at: "2026-01-01T15:00:00Z".to_string(),
+                    validation_score: pnl / 10.0,
+                    validation_objective_value: pnl / 10.0,
+                    test_objective_value: pnl / 10.0,
+                    test_realized_pnl: pnl,
+                    test_gross_realized_pnl: pnl + 10.0,
+                    test_commissions_paid: 3.0,
+                    test_max_drawdown: 20.0,
+                    test_closed_trades: 4,
+                    test_generated_signals: 6,
+                    test_blocked_signals: 1,
+                    test_win_rate: 55.0,
+                    test_profit_factor: 1.4,
+                    test_expectancy: 12.0,
+                    test_average_trade_net_pnl: 8.0,
+                })
+                .unwrap();
+        }
+
+        let top = repository.load_top_optimized_strategy_results(3).unwrap();
+        let snapshot = repository.load_operator_snapshot().unwrap();
+
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].test_realized_pnl, 310.0);
+        assert_eq!(top[1].test_realized_pnl, 220.0);
+        assert_eq!(top[2].test_realized_pnl, 125.0);
+        assert_eq!(snapshot.strategy_leaderboard.len(), 3);
+        assert_eq!(snapshot.strategy_leaderboard[0].test_realized_pnl, 310.0);
+        assert!(snapshot.paper_trading_sessions.is_empty());
+    }
+
+    #[test]
+    fn creates_and_updates_paper_trading_sessions() {
+        let repository = SqliteRepository::new(":memory:").unwrap();
+
+        let created = repository
+            .create_paper_trading_session(&PaperTradingSessionRecord {
+                status: PaperTradingSessionStatus::PendingConfiguration,
+                provider: PaperTradingProvider::Unspecified,
+                market_data_source: "databento_historical".to_string(),
+                strategy_name: "moving_average_crossover".to_string(),
+                strategy_signature: "signature-one".to_string(),
+                strategy_config_json: "{\"short_window\":5}".to_string(),
+                simulation_settings_json: "{\"order_size\":1}".to_string(),
+                optimization_mode: "Execution-aware".to_string(),
+                optimization_objective: "Highest validation net PnL".to_string(),
+                root: "MNQ".to_string(),
+                timeframe: "1m".to_string(),
+                selected_recorded_at: "2026-03-29T12:00:00Z".to_string(),
+                selected_test_start_at: "2026-01-01T14:00:00Z".to_string(),
+                selected_test_end_at: "2026-01-01T15:00:00Z".to_string(),
+            })
+            .unwrap();
+
+        assert_eq!(created.status, PaperTradingSessionStatus::PendingConfiguration);
+        assert_eq!(created.provider, PaperTradingProvider::Unspecified);
+        assert_eq!(created.market_data_source, "databento_historical");
+
+        let updated = repository
+            .update_paper_trading_session_status(
+                created.id,
+                PaperTradingSessionStatus::Stopped,
+                Some("session stopped by operator"),
+            )
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(updated.status, PaperTradingSessionStatus::Stopped);
+        assert_eq!(updated.latest_error.as_deref(), Some("session stopped by operator"));
+        assert!(updated.stopped_at.is_some());
+    }
+
+    #[test]
+    fn stores_paper_trading_session_events_in_reverse_chronological_order() {
+        let repository = SqliteRepository::new(":memory:").unwrap();
+        let session = repository
+            .create_paper_trading_session(&PaperTradingSessionRecord {
+                status: PaperTradingSessionStatus::Configured,
+                provider: PaperTradingProvider::TopstepX,
+                market_data_source: "preferred".to_string(),
+                strategy_name: "fair_value_gap".to_string(),
+                strategy_signature: "signature-two".to_string(),
+                strategy_config_json: "{}".to_string(),
+                simulation_settings_json: "{}".to_string(),
+                optimization_mode: "Strategy-only".to_string(),
+                optimization_objective: "Highest validation score".to_string(),
+                root: "MES".to_string(),
+                timeframe: "1m".to_string(),
+                selected_recorded_at: "2026-03-29T13:00:00Z".to_string(),
+                selected_test_start_at: "2026-01-02T14:00:00Z".to_string(),
+                selected_test_end_at: "2026-01-02T15:00:00Z".to_string(),
+            })
+            .unwrap();
+
+        repository
+            .record_paper_trading_session_event(
+                session.id,
+                PaperTradingEventLevel::Info,
+                "Session created from leaderboard.",
+            )
+            .unwrap();
+        repository
+            .record_paper_trading_session_event(
+                session.id,
+                PaperTradingEventLevel::Warning,
+                "Provider adapter has not been configured yet.",
+            )
+            .unwrap();
+
+        let events = repository.load_paper_trading_session_events(session.id, 10).unwrap();
+        let snapshot = repository.load_operator_snapshot().unwrap();
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].level, PaperTradingEventLevel::Warning);
+        assert_eq!(events[1].level, PaperTradingEventLevel::Info);
+        assert_eq!(snapshot.paper_trading_sessions.len(), 1);
+        assert_eq!(snapshot.paper_trading_sessions[0].id, session.id);
     }
 }

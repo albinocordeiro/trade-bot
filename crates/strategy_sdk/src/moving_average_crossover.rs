@@ -1,23 +1,40 @@
-use crate::{Strategy, StrategyContext};
+use crate::{Strategy, StrategyContext, TradeManagementConfig};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use tradebot_domain::{Bar, Signal, SignalSide};
+use tradebot_domain::{Bar, Signal, SignalSide, StrategyDecision};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MovingAverageCrossoverConfig {
+    pub short_window: usize,
+    pub long_window: usize,
+    #[serde(default)]
+    pub trade_management: TradeManagementConfig,
+}
+
+impl Default for MovingAverageCrossoverConfig {
+    fn default() -> Self {
+        Self { short_window: 2, long_window: 3, trade_management: TradeManagementConfig::default() }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct MovingAverageCrossoverStrategy {
-    short_window: usize,
-    long_window: usize,
+    config: MovingAverageCrossoverConfig,
     closes: VecDeque<f64>,
     last_side: Option<SignalSide>,
 }
 
 impl MovingAverageCrossoverStrategy {
     pub fn new(short_window: usize, long_window: usize) -> Self {
-        Self {
+        Self::from_config(MovingAverageCrossoverConfig {
             short_window,
             long_window,
-            closes: VecDeque::with_capacity(long_window),
-            last_side: None,
-        }
+            ..MovingAverageCrossoverConfig::default()
+        })
+    }
+
+    pub fn from_config(config: MovingAverageCrossoverConfig) -> Self {
+        Self { closes: VecDeque::with_capacity(config.long_window), config, last_side: None }
     }
 
     fn average(values: impl Iterator<Item = f64>) -> f64 {
@@ -33,18 +50,21 @@ impl Strategy for MovingAverageCrossoverStrategy {
         "moving_average_crossover"
     }
 
-    fn on_bar(&mut self, _context: &StrategyContext, bar: &Bar) -> Option<Signal> {
+    fn on_bar(&mut self, _context: &StrategyContext, bar: &Bar) -> Option<StrategyDecision> {
         self.closes.push_back(bar.close);
-        if self.closes.len() > self.long_window {
+        if self.closes.len() > self.config.long_window {
             self.closes.pop_front();
         }
 
-        if self.closes.len() < self.long_window {
+        if self.closes.len() < self.config.long_window {
             return None;
         }
 
         let short_average = Self::average(
-            self.closes.iter().skip(self.closes.len().saturating_sub(self.short_window)).copied(),
+            self.closes
+                .iter()
+                .skip(self.closes.len().saturating_sub(self.config.short_window))
+                .copied(),
         );
         let long_average = Self::average(self.closes.iter().copied());
 
@@ -56,8 +76,7 @@ impl Strategy for MovingAverageCrossoverStrategy {
         }
 
         self.last_side = Some(next_side);
-
-        Some(Signal {
+        let signal = Signal {
             strategy_name: self.name().to_string(),
             root: bar.root,
             timeframe: bar.timeframe,
@@ -68,6 +87,10 @@ impl Strategy for MovingAverageCrossoverStrategy {
                 if next_side == SignalSide::Long { "long" } else { "short" }
             ),
             generated_at: bar.timestamp,
-        })
+        };
+        let (stop_loss, take_profit) =
+            self.config.trade_management.exit_levels(bar.close, signal.side);
+
+        Some(StrategyDecision { signal, stop_loss, take_profit })
     }
 }
