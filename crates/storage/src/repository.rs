@@ -90,6 +90,77 @@ pub struct OptimizedStrategyResultRecord {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct StoredOptimizerGenerationRecord {
+    pub recorded_at: String,
+    pub session_key: String,
+    pub strategy_name: String,
+    pub optimization_mode: String,
+    pub optimization_objective: String,
+    pub root: String,
+    pub timeframe: String,
+    pub request_start_at: String,
+    pub request_end_at: String,
+    pub generation: usize,
+    pub generation_budget: usize,
+    pub survivor_budget: usize,
+    pub total_evaluations: usize,
+    pub best_validation_score: f64,
+    pub median_validation_score: f64,
+    pub best_validation_objective: f64,
+    pub incumbent_validation_score: f64,
+    pub incumbent_strategy_signature: String,
+    pub incumbent_config_json: String,
+    pub incumbent_validation_realized_pnl: f64,
+    pub incumbent_validation_closed_trades: usize,
+    pub incumbent_validation_run_name: String,
+    pub incumbent_test_realized_pnl: f64,
+    pub incumbent_test_closed_trades: usize,
+    pub incumbent_test_generated_signals: usize,
+    pub incumbent_test_blocked_signals: usize,
+    pub incumbent_test_profit_factor: f64,
+    pub incumbent_test_expectancy: f64,
+    pub incumbent_test_average_trade_net_pnl: f64,
+    pub incumbent_test_run_name: String,
+    pub incumbent_test_trade_preview_json: String,
+    pub incumbent_test_recent_signals_json: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptimizerGenerationRecord {
+    pub session_key: String,
+    pub strategy_name: String,
+    pub optimization_mode: String,
+    pub optimization_objective: String,
+    pub root: String,
+    pub timeframe: String,
+    pub request_start_at: String,
+    pub request_end_at: String,
+    pub generation: usize,
+    pub generation_budget: usize,
+    pub survivor_budget: usize,
+    pub total_evaluations: usize,
+    pub best_validation_score: f64,
+    pub median_validation_score: f64,
+    pub best_validation_objective: f64,
+    pub incumbent_validation_score: f64,
+    pub incumbent_strategy_signature: String,
+    pub incumbent_config_json: String,
+    pub incumbent_validation_realized_pnl: f64,
+    pub incumbent_validation_closed_trades: usize,
+    pub incumbent_validation_run_name: String,
+    pub incumbent_test_realized_pnl: f64,
+    pub incumbent_test_closed_trades: usize,
+    pub incumbent_test_generated_signals: usize,
+    pub incumbent_test_blocked_signals: usize,
+    pub incumbent_test_profit_factor: f64,
+    pub incumbent_test_expectancy: f64,
+    pub incumbent_test_average_trade_net_pnl: f64,
+    pub incumbent_test_run_name: String,
+    pub incumbent_test_trade_preview_json: String,
+    pub incumbent_test_recent_signals_json: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct StoredPaperTradingSession {
     pub id: i64,
     pub created_at: String,
@@ -751,6 +822,209 @@ impl SqliteRepository {
             .map_err(Into::into)
     }
 
+    pub fn record_optimizer_generation(
+        &self,
+        record: &OptimizerGenerationRecord,
+    ) -> Result<StoredOptimizerGenerationRecord> {
+        let recorded_at = Utc::now().to_rfc3339();
+        self.connection.execute(
+            r#"
+            INSERT INTO optimizer_generation_history (
+                recorded_at, session_key, strategy_name, optimization_mode, optimization_objective,
+                root, timeframe, request_start_at, request_end_at,
+                generation, generation_budget, survivor_budget, total_evaluations,
+                best_validation_score, median_validation_score, best_validation_objective,
+                incumbent_validation_score, incumbent_strategy_signature, incumbent_config_json,
+                incumbent_validation_realized_pnl, incumbent_validation_closed_trades,
+                incumbent_validation_run_name, incumbent_test_realized_pnl,
+                incumbent_test_closed_trades, incumbent_test_generated_signals,
+                incumbent_test_blocked_signals, incumbent_test_profit_factor,
+                incumbent_test_expectancy, incumbent_test_average_trade_net_pnl,
+                incumbent_test_run_name, incumbent_test_trade_preview_json,
+                incumbent_test_recent_signals_json
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16,
+                ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23,
+                ?24, ?25, ?26,
+                ?27, ?28, ?29,
+                ?30, ?31, ?32
+            )
+            ON CONFLICT(session_key, generation) DO UPDATE SET
+                recorded_at = excluded.recorded_at,
+                strategy_name = excluded.strategy_name,
+                optimization_mode = excluded.optimization_mode,
+                optimization_objective = excluded.optimization_objective,
+                root = excluded.root,
+                timeframe = excluded.timeframe,
+                request_start_at = excluded.request_start_at,
+                request_end_at = excluded.request_end_at,
+                generation_budget = excluded.generation_budget,
+                survivor_budget = excluded.survivor_budget,
+                total_evaluations = excluded.total_evaluations,
+                best_validation_score = excluded.best_validation_score,
+                median_validation_score = excluded.median_validation_score,
+                best_validation_objective = excluded.best_validation_objective,
+                incumbent_validation_score = excluded.incumbent_validation_score,
+                incumbent_strategy_signature = excluded.incumbent_strategy_signature,
+                incumbent_config_json = excluded.incumbent_config_json,
+                incumbent_validation_realized_pnl = excluded.incumbent_validation_realized_pnl,
+                incumbent_validation_closed_trades = excluded.incumbent_validation_closed_trades,
+                incumbent_validation_run_name = excluded.incumbent_validation_run_name,
+                incumbent_test_realized_pnl = excluded.incumbent_test_realized_pnl,
+                incumbent_test_closed_trades = excluded.incumbent_test_closed_trades,
+                incumbent_test_generated_signals = excluded.incumbent_test_generated_signals,
+                incumbent_test_blocked_signals = excluded.incumbent_test_blocked_signals,
+                incumbent_test_profit_factor = excluded.incumbent_test_profit_factor,
+                incumbent_test_expectancy = excluded.incumbent_test_expectancy,
+                incumbent_test_average_trade_net_pnl = excluded.incumbent_test_average_trade_net_pnl,
+                incumbent_test_run_name = excluded.incumbent_test_run_name,
+                incumbent_test_trade_preview_json = excluded.incumbent_test_trade_preview_json,
+                incumbent_test_recent_signals_json = excluded.incumbent_test_recent_signals_json
+            "#,
+            params![
+                recorded_at,
+                record.session_key,
+                record.strategy_name,
+                record.optimization_mode,
+                record.optimization_objective,
+                record.root,
+                record.timeframe,
+                record.request_start_at,
+                record.request_end_at,
+                record.generation as i64,
+                record.generation_budget as i64,
+                record.survivor_budget as i64,
+                record.total_evaluations as i64,
+                record.best_validation_score,
+                record.median_validation_score,
+                record.best_validation_objective,
+                record.incumbent_validation_score,
+                record.incumbent_strategy_signature,
+                record.incumbent_config_json,
+                record.incumbent_validation_realized_pnl,
+                record.incumbent_validation_closed_trades as i64,
+                record.incumbent_validation_run_name,
+                record.incumbent_test_realized_pnl,
+                record.incumbent_test_closed_trades as i64,
+                record.incumbent_test_generated_signals as i64,
+                record.incumbent_test_blocked_signals as i64,
+                record.incumbent_test_profit_factor,
+                record.incumbent_test_expectancy,
+                record.incumbent_test_average_trade_net_pnl,
+                record.incumbent_test_run_name,
+                record.incumbent_test_trade_preview_json,
+                record.incumbent_test_recent_signals_json,
+            ],
+        )?;
+
+        Ok(StoredOptimizerGenerationRecord {
+            recorded_at,
+            session_key: record.session_key.clone(),
+            strategy_name: record.strategy_name.clone(),
+            optimization_mode: record.optimization_mode.clone(),
+            optimization_objective: record.optimization_objective.clone(),
+            root: record.root.clone(),
+            timeframe: record.timeframe.clone(),
+            request_start_at: record.request_start_at.clone(),
+            request_end_at: record.request_end_at.clone(),
+            generation: record.generation,
+            generation_budget: record.generation_budget,
+            survivor_budget: record.survivor_budget,
+            total_evaluations: record.total_evaluations,
+            best_validation_score: record.best_validation_score,
+            median_validation_score: record.median_validation_score,
+            best_validation_objective: record.best_validation_objective,
+            incumbent_validation_score: record.incumbent_validation_score,
+            incumbent_strategy_signature: record.incumbent_strategy_signature.clone(),
+            incumbent_config_json: record.incumbent_config_json.clone(),
+            incumbent_validation_realized_pnl: record.incumbent_validation_realized_pnl,
+            incumbent_validation_closed_trades: record.incumbent_validation_closed_trades,
+            incumbent_validation_run_name: record.incumbent_validation_run_name.clone(),
+            incumbent_test_realized_pnl: record.incumbent_test_realized_pnl,
+            incumbent_test_closed_trades: record.incumbent_test_closed_trades,
+            incumbent_test_generated_signals: record.incumbent_test_generated_signals,
+            incumbent_test_blocked_signals: record.incumbent_test_blocked_signals,
+            incumbent_test_profit_factor: record.incumbent_test_profit_factor,
+            incumbent_test_expectancy: record.incumbent_test_expectancy,
+            incumbent_test_average_trade_net_pnl: record.incumbent_test_average_trade_net_pnl,
+            incumbent_test_run_name: record.incumbent_test_run_name.clone(),
+            incumbent_test_trade_preview_json: record.incumbent_test_trade_preview_json.clone(),
+            incumbent_test_recent_signals_json: record.incumbent_test_recent_signals_json.clone(),
+        })
+    }
+
+    pub fn load_optimizer_generation_history(
+        &self,
+        session_key: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredOptimizerGenerationRecord>> {
+        let mut statement = self.connection.prepare(
+            r#"
+            SELECT
+                recorded_at, session_key, strategy_name, optimization_mode, optimization_objective,
+                root, timeframe, request_start_at, request_end_at,
+                generation, generation_budget, survivor_budget, total_evaluations,
+                best_validation_score, median_validation_score, best_validation_objective,
+                incumbent_validation_score, incumbent_strategy_signature, incumbent_config_json,
+                incumbent_validation_realized_pnl, incumbent_validation_closed_trades,
+                incumbent_validation_run_name, incumbent_test_realized_pnl,
+                incumbent_test_closed_trades, incumbent_test_generated_signals,
+                incumbent_test_blocked_signals, incumbent_test_profit_factor,
+                incumbent_test_expectancy, incumbent_test_average_trade_net_pnl,
+                incumbent_test_run_name, incumbent_test_trade_preview_json,
+                incumbent_test_recent_signals_json
+            FROM optimizer_generation_history
+            WHERE session_key = ?1
+            ORDER BY generation DESC
+            LIMIT ?2
+            "#,
+        )?;
+
+        statement
+            .query_map(params![session_key, limit as i64], |row| {
+                Ok(StoredOptimizerGenerationRecord {
+                    recorded_at: row.get(0)?,
+                    session_key: row.get(1)?,
+                    strategy_name: row.get(2)?,
+                    optimization_mode: row.get(3)?,
+                    optimization_objective: row.get(4)?,
+                    root: row.get(5)?,
+                    timeframe: row.get(6)?,
+                    request_start_at: row.get(7)?,
+                    request_end_at: row.get(8)?,
+                    generation: row.get::<_, i64>(9)? as usize,
+                    generation_budget: row.get::<_, i64>(10)? as usize,
+                    survivor_budget: row.get::<_, i64>(11)? as usize,
+                    total_evaluations: row.get::<_, i64>(12)? as usize,
+                    best_validation_score: row.get(13)?,
+                    median_validation_score: row.get(14)?,
+                    best_validation_objective: row.get(15)?,
+                    incumbent_validation_score: row.get(16)?,
+                    incumbent_strategy_signature: row.get(17)?,
+                    incumbent_config_json: row.get(18)?,
+                    incumbent_validation_realized_pnl: row.get(19)?,
+                    incumbent_validation_closed_trades: row.get::<_, i64>(20)? as usize,
+                    incumbent_validation_run_name: row.get(21)?,
+                    incumbent_test_realized_pnl: row.get(22)?,
+                    incumbent_test_closed_trades: row.get::<_, i64>(23)? as usize,
+                    incumbent_test_generated_signals: row.get::<_, i64>(24)? as usize,
+                    incumbent_test_blocked_signals: row.get::<_, i64>(25)? as usize,
+                    incumbent_test_profit_factor: row.get(26)?,
+                    incumbent_test_expectancy: row.get(27)?,
+                    incumbent_test_average_trade_net_pnl: row.get(28)?,
+                    incumbent_test_run_name: row.get(29)?,
+                    incumbent_test_trade_preview_json: row.get(30)?,
+                    incumbent_test_recent_signals_json: row.get(31)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     pub fn create_paper_trading_session(
         &self,
         record: &PaperTradingSessionRecord,
@@ -1260,6 +1534,43 @@ impl SqliteRepository {
                 )
             );
 
+            CREATE TABLE IF NOT EXISTS optimizer_generation_history (
+                id INTEGER PRIMARY KEY,
+                recorded_at TEXT NOT NULL,
+                session_key TEXT NOT NULL,
+                strategy_name TEXT NOT NULL,
+                optimization_mode TEXT NOT NULL,
+                optimization_objective TEXT NOT NULL,
+                root TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                request_start_at TEXT NOT NULL,
+                request_end_at TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                generation_budget INTEGER NOT NULL,
+                survivor_budget INTEGER NOT NULL,
+                total_evaluations INTEGER NOT NULL,
+                best_validation_score REAL NOT NULL,
+                median_validation_score REAL NOT NULL,
+                best_validation_objective REAL NOT NULL,
+                incumbent_validation_score REAL NOT NULL,
+                incumbent_strategy_signature TEXT NOT NULL,
+                incumbent_config_json TEXT NOT NULL,
+                incumbent_validation_realized_pnl REAL NOT NULL DEFAULT 0.0,
+                incumbent_validation_closed_trades INTEGER NOT NULL DEFAULT 0,
+                incumbent_validation_run_name TEXT NOT NULL DEFAULT '',
+                incumbent_test_realized_pnl REAL NOT NULL DEFAULT 0.0,
+                incumbent_test_closed_trades INTEGER NOT NULL DEFAULT 0,
+                incumbent_test_generated_signals INTEGER NOT NULL DEFAULT 0,
+                incumbent_test_blocked_signals INTEGER NOT NULL DEFAULT 0,
+                incumbent_test_profit_factor REAL NOT NULL DEFAULT 0.0,
+                incumbent_test_expectancy REAL NOT NULL DEFAULT 0.0,
+                incumbent_test_average_trade_net_pnl REAL NOT NULL DEFAULT 0.0,
+                incumbent_test_run_name TEXT NOT NULL DEFAULT '',
+                incumbent_test_trade_preview_json TEXT NOT NULL DEFAULT '[]',
+                incumbent_test_recent_signals_json TEXT NOT NULL DEFAULT '[]',
+                UNIQUE (session_key, generation)
+            );
+
             CREATE TABLE IF NOT EXISTS paper_trading_sessions (
                 id INTEGER PRIMARY KEY,
                 created_at TEXT NOT NULL,
@@ -1420,8 +1731,8 @@ fn parse_paper_trading_event_level(value: &str) -> rusqlite::Result<PaperTrading
 #[cfg(test)]
 mod tests {
     use super::{
-        BacktestRunMetadata, OptimizedStrategyResultRecord, PaperTradingSessionRecord,
-        SqliteRepository, StoredMarketBar,
+        BacktestRunMetadata, OptimizedStrategyResultRecord, OptimizerGenerationRecord,
+        PaperTradingSessionRecord, SqliteRepository, StoredMarketBar,
     };
     use chrono::{TimeZone, Utc};
     use tradebot_backtest::{
@@ -1713,6 +2024,128 @@ mod tests {
         assert_eq!(snapshot.strategy_leaderboard.len(), 3);
         assert_eq!(snapshot.strategy_leaderboard[0].test_realized_pnl, 310.0);
         assert!(snapshot.paper_trading_sessions.is_empty());
+    }
+
+    #[test]
+    fn stores_optimizer_generation_history_by_session() {
+        let repository = SqliteRepository::new(":memory:").unwrap();
+
+        repository
+            .record_optimizer_generation(&OptimizerGenerationRecord {
+                session_key: "session-a".to_string(),
+                strategy_name: "opening_box_rejection".to_string(),
+                optimization_mode: "Execution-aware".to_string(),
+                optimization_objective: "Highest validation net PnL".to_string(),
+                root: "MNQ".to_string(),
+                timeframe: "1m".to_string(),
+                request_start_at: "2026-01-01T00:00:00Z".to_string(),
+                request_end_at: "2026-03-31T00:00:00Z".to_string(),
+                generation: 1,
+                generation_budget: 1000,
+                survivor_budget: 31,
+                total_evaluations: 1031,
+                best_validation_score: 12.5,
+                median_validation_score: 3.5,
+                best_validation_objective: 18.0,
+                incumbent_validation_score: 12.5,
+                incumbent_strategy_signature: "sig-1".to_string(),
+                incumbent_config_json: "{\"breakout_buffer_points\":0.5}".to_string(),
+                incumbent_validation_realized_pnl: 120.0,
+                incumbent_validation_closed_trades: 6,
+                incumbent_validation_run_name: "optimizer-validation".to_string(),
+                incumbent_test_realized_pnl: 75.0,
+                incumbent_test_closed_trades: 5,
+                incumbent_test_generated_signals: 7,
+                incumbent_test_blocked_signals: 0,
+                incumbent_test_profit_factor: 1.6,
+                incumbent_test_expectancy: 15.0,
+                incumbent_test_average_trade_net_pnl: 15.0,
+                incumbent_test_run_name: "optimizer-test".to_string(),
+                incumbent_test_trade_preview_json: "[{\"entry_time\":\"2026-03-01 10:00\"}]"
+                    .to_string(),
+                incumbent_test_recent_signals_json: "[{\"generated_at\":\"2026-03-01 10:00\"}]"
+                    .to_string(),
+            })
+            .unwrap();
+        repository
+            .record_optimizer_generation(&OptimizerGenerationRecord {
+                session_key: "session-a".to_string(),
+                strategy_name: "opening_box_rejection".to_string(),
+                optimization_mode: "Execution-aware".to_string(),
+                optimization_objective: "Highest validation net PnL".to_string(),
+                root: "MNQ".to_string(),
+                timeframe: "1m".to_string(),
+                request_start_at: "2026-01-01T00:00:00Z".to_string(),
+                request_end_at: "2026-03-31T00:00:00Z".to_string(),
+                generation: 2,
+                generation_budget: 1000,
+                survivor_budget: 31,
+                total_evaluations: 2062,
+                best_validation_score: 13.5,
+                median_validation_score: 4.0,
+                best_validation_objective: 19.0,
+                incumbent_validation_score: 13.5,
+                incumbent_strategy_signature: "sig-2".to_string(),
+                incumbent_config_json: "{\"breakout_buffer_points\":0.75}".to_string(),
+                incumbent_validation_realized_pnl: 135.0,
+                incumbent_validation_closed_trades: 7,
+                incumbent_validation_run_name: "optimizer-validation-2".to_string(),
+                incumbent_test_realized_pnl: 90.0,
+                incumbent_test_closed_trades: 6,
+                incumbent_test_generated_signals: 8,
+                incumbent_test_blocked_signals: 1,
+                incumbent_test_profit_factor: 1.8,
+                incumbent_test_expectancy: 15.0,
+                incumbent_test_average_trade_net_pnl: 15.0,
+                incumbent_test_run_name: "optimizer-test-2".to_string(),
+                incumbent_test_trade_preview_json: "[{\"entry_time\":\"2026-03-02 10:00\"}]"
+                    .to_string(),
+                incumbent_test_recent_signals_json: "[{\"generated_at\":\"2026-03-02 10:00\"}]"
+                    .to_string(),
+            })
+            .unwrap();
+        repository
+            .record_optimizer_generation(&OptimizerGenerationRecord {
+                session_key: "session-b".to_string(),
+                strategy_name: "moving_average_crossover".to_string(),
+                optimization_mode: "Strategy-only".to_string(),
+                optimization_objective: "Most signals".to_string(),
+                root: "MES".to_string(),
+                timeframe: "1m".to_string(),
+                request_start_at: "2026-01-01T00:00:00Z".to_string(),
+                request_end_at: "2026-03-31T00:00:00Z".to_string(),
+                generation: 1,
+                generation_budget: 1000,
+                survivor_budget: 31,
+                total_evaluations: 1031,
+                best_validation_score: 4.0,
+                median_validation_score: 2.0,
+                best_validation_objective: 4.0,
+                incumbent_validation_score: 4.0,
+                incumbent_strategy_signature: "sig-b".to_string(),
+                incumbent_config_json: "{\"short_window\":5}".to_string(),
+                incumbent_validation_realized_pnl: 0.0,
+                incumbent_validation_closed_trades: 0,
+                incumbent_validation_run_name: "".to_string(),
+                incumbent_test_realized_pnl: 0.0,
+                incumbent_test_closed_trades: 0,
+                incumbent_test_generated_signals: 4,
+                incumbent_test_blocked_signals: 0,
+                incumbent_test_profit_factor: 0.0,
+                incumbent_test_expectancy: 0.0,
+                incumbent_test_average_trade_net_pnl: 0.0,
+                incumbent_test_run_name: "".to_string(),
+                incumbent_test_trade_preview_json: "[]".to_string(),
+                incumbent_test_recent_signals_json: "[]".to_string(),
+            })
+            .unwrap();
+
+        let history = repository.load_optimizer_generation_history("session-a", 10).unwrap();
+
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].generation, 2);
+        assert_eq!(history[0].incumbent_strategy_signature, "sig-2");
+        assert_eq!(history[1].generation, 1);
     }
 
     #[test]

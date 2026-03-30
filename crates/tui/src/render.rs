@@ -12,15 +12,20 @@ use crate::{
     },
     strategy_form::{ReplayStrategyConfig, StrategyFormState},
     strategy_leaderboard::StrategyLeaderboardState,
-    strategy_optimization::{OptimizationCandidate, StrategyOptimizationState},
+    strategy_optimization::{
+        OptimizationCandidate, OptimizationPanelFocus, StrategyOptimizationState,
+    },
     trades_tab::TradesTabState,
 };
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     prelude::Stylize,
     style::{Color, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Gauge, Paragraph, Sparkline, Tabs, Wrap},
+    widgets::{
+        Block, Borders, Gauge, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+        Sparkline, Tabs, Wrap,
+    },
 };
 use tradebot_backtest::{BacktestReplay, ExecutedTrade, ReplayEvent, TradeQualityMetrics};
 use tradebot_domain::{Bar, PositionSide, SignalSide};
@@ -230,6 +235,11 @@ where
                 .status_message()
                 .unwrap_or("Set parameter ranges and an initial guess, then run optimize.")
                 .to_string();
+            let scroll_hint = if optimization_form.focused_panel() == OptimizationPanelFocus::Form {
+                "move field"
+            } else {
+                "scroll focused panel"
+            };
 
             Line::from(vec![
                 Span::raw(format!("Mode {mode}")),
@@ -238,8 +248,14 @@ where
                 Span::raw("  "),
                 Span::raw(format!("Objective {}", optimization_form.objective().label())),
                 Span::raw("  "),
+                Span::raw(format!("Panel {}", optimization_form.focused_panel().label())),
+                Span::raw("  "),
+                Span::styled("[ / ]", Style::default().fg(Color::Cyan)),
+                Span::raw(" focus panel  "),
                 Span::styled("↑/↓", Style::default().fg(Color::Cyan)),
-                Span::raw(" move field  "),
+                Span::raw(format!("{scroll_hint}  ")),
+                Span::styled("PgUp/PgDn", Style::default().fg(Color::Cyan)),
+                Span::raw(" fast scroll  "),
                 Span::styled("←/→", Style::default().fg(Color::Cyan)),
                 Span::raw(if optimization_form.is_running() {
                     " progress locked  "
@@ -445,14 +461,13 @@ fn draw_strategy_optimization_body(
         })
         .collect::<Vec<_>>();
 
-    frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .block(Block::default().borders(Borders::ALL).title(format!(
-                "Strategy Optimization ({})",
-                optimization_form.strategy_config().strategy_name()
-            )))
-            .wrap(Wrap { trim: false }),
+    draw_scrollable_text_panel(
+        frame,
         columns[0],
+        &format!("Strategy Optimization ({})", optimization_form.strategy_config().strategy_name()),
+        lines,
+        optimization_form.form_scroll_offset(columns[0].height.saturating_sub(2) as usize),
+        optimization_form.focused_panel() == OptimizationPanelFocus::Form,
     );
 
     let workspace = Layout::default()
@@ -468,11 +483,13 @@ fn draw_strategy_optimization_body(
         .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
         .split(workspace[1]);
 
-    frame.render_widget(
-        Paragraph::new(Text::from(optimizer_session_lines(optimization_form)))
-            .block(Block::default().borders(Borders::ALL).title("Optimizer Session"))
-            .wrap(Wrap { trim: false }),
+    draw_scrollable_text_panel(
+        frame,
         top[0],
+        "Optimizer Session",
+        optimizer_session_lines(optimization_form),
+        optimization_form.panel_scroll_offset(OptimizationPanelFocus::Session),
+        optimization_form.focused_panel() == OptimizationPanelFocus::Session,
     );
     draw_convergence_panel(frame, top[1], optimization_form);
 
@@ -494,19 +511,19 @@ fn draw_strategy_optimization_body(
         candidate_lines
             .push(Line::from("No elite candidates yet. Start the optimizer to build the archive."));
     }
-    frame.render_widget(
-        Paragraph::new(Text::from(candidate_lines))
-            .block(
-                Block::default().borders(Borders::ALL).title(format!(
-                    "Validation-First Archive ({})",
-                    optimization_form.mode().label()
-                )),
-            )
-            .wrap(Wrap { trim: false }),
+    draw_scrollable_text_panel(
+        frame,
         bottom[0],
+        &format!("Validation-First Archive ({})", optimization_form.mode().label()),
+        candidate_lines,
+        optimization_form.panel_scroll_offset(OptimizationPanelFocus::Archive),
+        optimization_form.focused_panel() == OptimizationPanelFocus::Archive,
     );
-    frame.render_widget(
-        Paragraph::new(Text::from(selected_candidate_detail_lines(
+    draw_scrollable_text_panel(
+        frame,
+        bottom[1],
+        "Current Incumbent",
+        selected_candidate_detail_lines(
             optimization_form.objective().label(),
             optimization_form.mode(),
             optimization_form.optimization_window_label(),
@@ -514,11 +531,80 @@ fn draw_strategy_optimization_body(
             optimization_form.test_window_label(),
             0,
             optimization_form.incumbent_candidate(),
-        )))
-        .block(Block::default().borders(Borders::ALL).title("Current Incumbent"))
-        .wrap(Wrap { trim: false }),
-        bottom[1],
+        ),
+        optimization_form.panel_scroll_offset(OptimizationPanelFocus::Incumbent),
+        optimization_form.focused_panel() == OptimizationPanelFocus::Incumbent,
     );
+}
+
+fn draw_scrollable_text_panel(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    title: &str,
+    lines: Vec<Line<'static>>,
+    requested_scroll_offset: usize,
+    focused: bool,
+) {
+    let block = Block::default().borders(Borders::ALL).title(title).border_style(if focused {
+        Style::default().fg(Color::Yellow).bold()
+    } else {
+        Style::default()
+    });
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let text = Text::from(lines);
+    let content_height = rendered_text_height(&text, inner.width.saturating_sub(1).max(1));
+    let viewport_height = inner.height as usize;
+    let max_scroll = content_height.saturating_sub(viewport_height);
+    let scroll_offset = requested_scroll_offset.min(max_scroll);
+    let has_scrollbar = content_height > viewport_height && inner.width > 1;
+
+    let content_area = if has_scrollbar {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(0), Constraint::Length(1)])
+            .split(inner)[0]
+    } else {
+        inner
+    };
+
+    frame.render_widget(
+        Paragraph::new(text).wrap(Wrap { trim: false }).scroll((scroll_offset as u16, 0)),
+        content_area,
+    );
+
+    if has_scrollbar {
+        let scrollbar_area = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(0), Constraint::Length(1)])
+            .split(inner)[1];
+        let mut scrollbar_state = ScrollbarState::new(content_height).position(scroll_offset);
+        frame.render_stateful_widget(
+            Scrollbar::default()
+                .orientation(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None),
+            scrollbar_area,
+            &mut scrollbar_state,
+        );
+    }
+}
+
+fn rendered_text_height(text: &Text<'_>, width: u16) -> usize {
+    let width = width.max(1) as usize;
+    text.lines
+        .iter()
+        .map(|line| {
+            let line_width =
+                line.spans.iter().map(|span| span.content.chars().count()).sum::<usize>();
+            line_width.max(1).div_ceil(width)
+        })
+        .sum::<usize>()
 }
 
 fn draw_runs_body(

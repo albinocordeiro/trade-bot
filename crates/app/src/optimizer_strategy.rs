@@ -138,8 +138,11 @@ fn validate_moving_average_crossover_search_space(
 }
 
 fn validate_opening_box_rejection_search_space(
-    _search_space: &OptimizationSearchSpace,
+    search_space: &OptimizationSearchSpace,
 ) -> Result<()> {
+    if search_space.opening_box_max_retest_bars.max < 1 {
+        anyhow::bail!("Opening-box retest range must allow at least one bar.");
+    }
     Ok(())
 }
 
@@ -314,6 +317,14 @@ fn random_opening_box_rejection_candidate(
             seed,
             search_space.opening_box_midpoint_tolerance_points,
         ),
+        rejection_confirmation_buffer_points: random_f64_inclusive(
+            seed,
+            search_space.opening_box_rejection_confirmation_buffer_points,
+        ),
+        minimum_rejection_body_points: random_f64_inclusive(
+            seed,
+            search_space.opening_box_min_rejection_body_points,
+        ),
         rejection_wick_buffer_points: random_f64_inclusive(
             seed,
             search_space.opening_box_rejection_wick_buffer_points,
@@ -333,6 +344,9 @@ fn normalize_opening_box_rejection_candidate(
     let (breakout_min, breakout_max) = search_space.opening_box_breakout_buffer_points.normalized();
     let (midpoint_min, midpoint_max) =
         search_space.opening_box_midpoint_tolerance_points.normalized();
+    let (reclaim_min, reclaim_max) =
+        search_space.opening_box_rejection_confirmation_buffer_points.normalized();
+    let (body_min, body_max) = search_space.opening_box_min_rejection_body_points.normalized();
     let (wick_min, wick_max) = search_space.opening_box_rejection_wick_buffer_points.normalized();
     let (retest_min, retest_max) = search_space.opening_box_max_retest_bars.normalized();
 
@@ -341,6 +355,12 @@ fn normalize_opening_box_rejection_candidate(
         midpoint_tolerance_points: config
             .midpoint_tolerance_points
             .clamp(midpoint_min, midpoint_max),
+        rejection_confirmation_buffer_points: config
+            .rejection_confirmation_buffer_points
+            .clamp(reclaim_min, reclaim_max),
+        minimum_rejection_body_points: config
+            .minimum_rejection_body_points
+            .clamp(body_min, body_max),
         rejection_wick_buffer_points: config.rejection_wick_buffer_points.clamp(wick_min, wick_max),
         max_retest_bars: config.max_retest_bars.clamp(retest_min, retest_max),
         minimum_reward_to_risk: config.minimum_reward_to_risk.max(2.0),
@@ -371,6 +391,16 @@ fn crossover_opening_box_rejection_candidate(
             seed,
             left.midpoint_tolerance_points,
             right.midpoint_tolerance_points,
+        ),
+        rejection_confirmation_buffer_points: choose_f64(
+            seed,
+            left.rejection_confirmation_buffer_points,
+            right.rejection_confirmation_buffer_points,
+        ),
+        minimum_rejection_body_points: choose_f64(
+            seed,
+            left.minimum_rejection_body_points,
+            right.minimum_rejection_body_points,
         ),
         rejection_wick_buffer_points: choose_f64(
             seed,
@@ -407,6 +437,16 @@ fn mutate_opening_box_rejection_candidate(
             config.midpoint_tolerance_points,
             search_space.opening_box_midpoint_tolerance_points,
         ),
+        rejection_confirmation_buffer_points: mutated_f64(
+            seed,
+            config.rejection_confirmation_buffer_points,
+            search_space.opening_box_rejection_confirmation_buffer_points,
+        ),
+        minimum_rejection_body_points: mutated_f64(
+            seed,
+            config.minimum_rejection_body_points,
+            search_space.opening_box_min_rejection_body_points,
+        ),
         rejection_wick_buffer_points: mutated_f64(
             seed,
             config.rejection_wick_buffer_points,
@@ -424,6 +464,8 @@ fn mutate_opening_box_rejection_candidate(
 fn fold_opening_box_rejection_seed(search_space: &OptimizationSearchSpace, seed: &mut u64) {
     fold_float_range(seed, search_space.opening_box_breakout_buffer_points);
     fold_float_range(seed, search_space.opening_box_midpoint_tolerance_points);
+    fold_float_range(seed, search_space.opening_box_rejection_confirmation_buffer_points);
+    fold_float_range(seed, search_space.opening_box_min_rejection_body_points);
     fold_float_range(seed, search_space.opening_box_rejection_wick_buffer_points);
     fold_integer_range(seed, search_space.opening_box_max_retest_bars);
 }

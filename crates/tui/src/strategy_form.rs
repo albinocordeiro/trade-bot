@@ -659,6 +659,8 @@ impl FairValueGapFormState {
 enum OpeningBoxRejectionField {
     BreakoutBufferPoints,
     MidpointTolerancePoints,
+    RejectionCloseBufferPoints,
+    MinimumRejectionBodyPoints,
     RejectionWickBufferPoints,
     MaxRetestBars,
     MinimumRewardToRisk,
@@ -666,9 +668,11 @@ enum OpeningBoxRejectionField {
 }
 
 impl OpeningBoxRejectionField {
-    const ALL: [OpeningBoxRejectionField; 6] = [
+    const ALL: [OpeningBoxRejectionField; 8] = [
         OpeningBoxRejectionField::BreakoutBufferPoints,
         OpeningBoxRejectionField::MidpointTolerancePoints,
+        OpeningBoxRejectionField::RejectionCloseBufferPoints,
+        OpeningBoxRejectionField::MinimumRejectionBodyPoints,
         OpeningBoxRejectionField::RejectionWickBufferPoints,
         OpeningBoxRejectionField::MaxRetestBars,
         OpeningBoxRejectionField::MinimumRewardToRisk,
@@ -679,6 +683,8 @@ impl OpeningBoxRejectionField {
         match self {
             Self::BreakoutBufferPoints => "Breakout buffer (pts)",
             Self::MidpointTolerancePoints => "Midpoint tolerance (pts)",
+            Self::RejectionCloseBufferPoints => "Reclaim buffer (pts)",
+            Self::MinimumRejectionBodyPoints => "Min rejection body (pts)",
             Self::RejectionWickBufferPoints => "Rejection wick buffer (pts)",
             Self::MaxRetestBars => "Max retest bars",
             Self::MinimumRewardToRisk => "Min reward / risk",
@@ -693,6 +699,12 @@ impl OpeningBoxRejectionField {
             }
             Self::MidpointTolerancePoints => {
                 "    Touch allowance around the box midpoint when waiting for the retest."
+            }
+            Self::RejectionCloseBufferPoints => {
+                "    Extra distance the retest candle must close back beyond the midpoint before the reclaim counts as a real rejection."
+            }
+            Self::MinimumRejectionBodyPoints => {
+                "    Minimum candle body size in the breakout direction on the rejection bar. Higher values filter weaker midpoint reclaims."
             }
             Self::RejectionWickBufferPoints => {
                 "    Extra points beyond the rejection wick used to place the protective stop."
@@ -842,6 +854,16 @@ impl OpeningBoxRejectionFormState {
                     self.config.midpoint_tolerance_points = value.max(0.0);
                 })
             }
+            OpeningBoxRejectionField::RejectionCloseBufferPoints => {
+                parse_float(trimmed).map(|value| {
+                    self.config.rejection_confirmation_buffer_points = value.max(0.0);
+                })
+            }
+            OpeningBoxRejectionField::MinimumRejectionBodyPoints => {
+                parse_float(trimmed).map(|value| {
+                    self.config.minimum_rejection_body_points = value.max(0.0);
+                })
+            }
             OpeningBoxRejectionField::RejectionWickBufferPoints => {
                 parse_float(trimmed).map(|value| {
                     self.config.rejection_wick_buffer_points = value.max(0.0);
@@ -883,6 +905,12 @@ impl OpeningBoxRejectionFormState {
             }
             OpeningBoxRejectionField::MidpointTolerancePoints => {
                 format!("{:.2}", self.config.midpoint_tolerance_points)
+            }
+            OpeningBoxRejectionField::RejectionCloseBufferPoints => {
+                format!("{:.2}", self.config.rejection_confirmation_buffer_points)
+            }
+            OpeningBoxRejectionField::MinimumRejectionBodyPoints => {
+                format!("{:.2}", self.config.minimum_rejection_body_points)
             }
             OpeningBoxRejectionField::RejectionWickBufferPoints => {
                 format!("{:.2}", self.config.rejection_wick_buffer_points)
@@ -928,6 +956,10 @@ impl OpeningBoxRejectionFormState {
     fn normalize_config(&mut self) {
         self.config.breakout_buffer_points = self.config.breakout_buffer_points.max(0.0);
         self.config.midpoint_tolerance_points = self.config.midpoint_tolerance_points.max(0.0);
+        self.config.rejection_confirmation_buffer_points =
+            self.config.rejection_confirmation_buffer_points.max(0.0);
+        self.config.minimum_rejection_body_points =
+            self.config.minimum_rejection_body_points.max(0.0);
         self.config.rejection_wick_buffer_points =
             self.config.rejection_wick_buffer_points.max(0.0);
         self.config.max_retest_bars = self.config.max_retest_bars.max(1);
@@ -1539,10 +1571,10 @@ mod tests {
             ChartTimeframe::OneMinute,
         );
 
-        for _ in 0..5 {
+        for _ in 0..7 {
             form.handle_key(KeyCode::Down);
         }
-        assert_eq!(form.field_views()[5].label, "Chart timeframe");
+        assert_eq!(form.field_views()[7].label, "Chart timeframe");
         assert_eq!(form.handle_key(KeyCode::Right), StrategyFormAction::Redraw);
         assert_eq!(form.chart_timeframe(), ChartTimeframe::FiveMinutes);
     }

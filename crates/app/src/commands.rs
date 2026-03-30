@@ -29,8 +29,8 @@ use tradebot_engine::{
 };
 use tradebot_execution::{AlertExecutionSink, TelegramSender, TwilioSmsSender};
 use tradebot_storage::{
-    BacktestRunMetadata, OptimizedStrategyResultRecord, PaperTradingSessionRecord,
-    SqliteRepository, StoredMarketBar, StoredOptimizedStrategyResult,
+    BacktestRunMetadata, OptimizedStrategyResultRecord, OptimizerGenerationRecord,
+    PaperTradingSessionRecord, SqliteRepository, StoredMarketBar, StoredOptimizedStrategyResult,
 };
 use tradebot_strategy_sdk::{Strategy, StrategyManifest, StrategyRegistry};
 use tradebot_tui::{
@@ -125,6 +125,7 @@ enum EvolutionPhase {
 
 #[derive(Debug)]
 struct EvolutionRuntime {
+    session_key: String,
     search_space: OptimizationSearchSpace,
     simulation_settings: SimulationSettings,
     optimization_window: WalkForwardWindow,
@@ -855,6 +856,12 @@ impl<'a> EvolutionOptimizerController<'a> {
                     snapshot.status = OptimizationSessionStatus::Paused;
                     snapshot.latest_status = "Recovered the previous optimizer checkpoint in a paused state. Press s to resume.".to_string();
                 }
+                if snapshot.session_key.is_empty() {
+                    snapshot.session_key = generate_optimizer_session_key(
+                        snapshot.root.as_str(),
+                        snapshot.search_space.strategy_config.strategy_name(),
+                    );
+                }
                 Some(snapshot)
             });
         let initial_strategy_config = snapshot
@@ -971,6 +978,15 @@ impl<'a> EvolutionOptimizerController<'a> {
         );
 
         Ok(EvolutionRuntime {
+            session_key: continue_snapshot
+                .map(|snapshot| snapshot.session_key.clone())
+                .filter(|session_key| !session_key.is_empty())
+                .unwrap_or_else(|| {
+                    generate_optimizer_session_key(
+                        self.request.root.as_str(),
+                        search_space.strategy_config.strategy_name(),
+                    )
+                }),
             search_space,
             simulation_settings,
             optimization_window,
@@ -1012,6 +1028,7 @@ impl<'a> EvolutionOptimizerController<'a> {
         let evaluations_per_second =
             if elapsed <= f64::EPSILON { 0.0 } else { runtime.total_evaluations as f64 / elapsed };
         let snapshot = OptimizationSessionSnapshot {
+            session_key: runtime.session_key.clone(),
             status,
             root: self.request.root.as_str().to_string(),
             timeframe: self.request.timeframe.label().to_string(),
@@ -1127,7 +1144,7 @@ impl ReplayOptimizer for EvolutionOptimizerController<'_> {
             return Ok(None);
         }
 
-        let mut leaderboard_records = None;
+        let mut generation_completed = false;
         let (phase_label, latest_status, generation_progress, next_phase) = {
             let runtime = self.runtime.as_mut().expect("checked above");
             match &mut runtime.phase {
@@ -1259,9 +1276,7 @@ impl ReplayOptimizer for EvolutionOptimizerController<'_> {
                             best_validation_objective: best_objective,
                             incumbent_validation_score: incumbent_score,
                         });
-                        // Snapshot the archive rows while we still have generation context,
-                        // then write them after the mutable runtime borrow ends.
-                        leaderboard_records = Some(optimized_strategy_result_records(runtime)?);
+                        generation_completed = true;
 
                         let seed_candidates = runtime
                             .elite_archive
@@ -1297,12 +1312,21 @@ impl ReplayOptimizer for EvolutionOptimizerController<'_> {
             }
         };
 
-        if let Some(records) = leaderboard_records {
-            persist_strategy_leaderboard_entries(self.repository, &records)?;
-        }
-
         if let Some(next_phase) = next_phase {
             self.runtime.as_mut().expect("checked above").phase = next_phase;
+        }
+
+        if generation_completed {
+            let records = {
+                let runtime = self.runtime.as_mut().expect("checked above");
+                persist_completed_generation_artifacts(
+                    self.repository,
+                    runtime,
+                    &self.backtest_config,
+                )?;
+                optimized_strategy_result_records(runtime)?
+            };
+            persist_strategy_leaderboard_entries(self.repository, &records)?;
         }
 
         let snapshot = self.refresh_snapshot(
@@ -1657,6 +1681,15 @@ fn remember_candidate(seen: &mut BTreeSet<String>, candidate: ReplayStrategyConf
 
 fn strategy_config_signature(candidate: ReplayStrategyConfig) -> Result<String> {
     serialize_strategy_manifest(&strategy_manifest_for_config(candidate)?)
+}
+
+fn generate_optimizer_session_key(root: &str, strategy_name: &str) -> String {
+    format!(
+        "{}-{}-{}",
+        root.to_lowercase(),
+        strategy_name,
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    )
 }
 
 fn crossover_candidate(
@@ -2474,6 +2507,203 @@ fn optimized_strategy_result_records(
         .collect()
 }
 
+#[derive(Clone, Debug)]
+struct IncumbentDiagnosticRuns {
+    training_run_name: String,
+    validation_run_name: String,
+    test_run_name: String,
+}
+
+fn persist_completed_generation_artifacts(
+    repository: &SqliteRepository,
+    runtime: &mut EvolutionRuntime,
+    backtest_config: &BacktestConfig,
+) -> Result<()> {
+    let Some(completed_generation) = runtime.convergence.last().map(|point| point.generation)
+    else {
+        return Ok(());
+    };
+    let Some(incumbent_config) = runtime.incumbent.as_ref().map(|candidate| candidate.config)
+    else {
+        return Ok(());
+    };
+
+    // Re-run the incumbent once per completed generation and persist those windows as named runs.
+    // This gives us durable trade-level diagnostics even after the optimizer moves on.
+    let run_names = persist_incumbent_generation_runs(
+        repository,
+        runtime,
+        backtest_config,
+        completed_generation,
+        incumbent_config,
+    )?;
+    attach_incumbent_run_names(runtime, incumbent_config, &run_names);
+
+    repository.record_optimizer_generation(&optimizer_generation_record(runtime)?)?;
+    Ok(())
+}
+
+fn persist_incumbent_generation_runs(
+    repository: &SqliteRepository,
+    runtime: &EvolutionRuntime,
+    backtest_config: &BacktestConfig,
+    completed_generation: usize,
+    config: ReplayStrategyConfig,
+) -> Result<IncumbentDiagnosticRuns> {
+    let strategy_manifest = strategy_manifest_for_config(config)?;
+    let strategy_settings_json = serialize_strategy_manifest(&strategy_manifest)?;
+
+    Ok(IncumbentDiagnosticRuns {
+        training_run_name: persist_optimizer_diagnostic_run(
+            repository,
+            runtime,
+            backtest_config,
+            config,
+            &strategy_settings_json,
+            completed_generation,
+            "train",
+            &runtime.optimization_window,
+            "optimizer_train",
+        )?,
+        validation_run_name: persist_optimizer_diagnostic_run(
+            repository,
+            runtime,
+            backtest_config,
+            config,
+            &strategy_settings_json,
+            completed_generation,
+            "validation",
+            &runtime.validation_window,
+            "optimizer_validation",
+        )?,
+        test_run_name: persist_optimizer_diagnostic_run(
+            repository,
+            runtime,
+            backtest_config,
+            config,
+            &strategy_settings_json,
+            completed_generation,
+            "test",
+            &runtime.test_window,
+            "optimizer_test",
+        )?,
+    })
+}
+
+fn persist_optimizer_diagnostic_run(
+    repository: &SqliteRepository,
+    runtime: &EvolutionRuntime,
+    backtest_config: &BacktestConfig,
+    config: ReplayStrategyConfig,
+    strategy_settings_json: &str,
+    completed_generation: usize,
+    window_label: &str,
+    window: &WalkForwardWindow,
+    run_kind: &str,
+) -> Result<String> {
+    let mut replay = build_manifest_replay(
+        window.bars.clone(),
+        window.request.clone(),
+        with_simulation_settings(backtest_config, runtime.simulation_settings),
+        config,
+    )?;
+    while replay.step()? {}
+    let report = replay.report();
+    let run_name = optimizer_diagnostic_run_name(
+        runtime.session_key.as_str(),
+        completed_generation,
+        window_label,
+    );
+
+    repository.record_backtest_run(
+        &run_name,
+        &report,
+        &BacktestRunMetadata {
+            strategy_name: config.strategy_name().to_string(),
+            request: window.request.clone(),
+            simulation_settings: runtime.simulation_settings,
+            strategy_settings_json: strategy_settings_json.to_string(),
+            run_kind: run_kind.to_string(),
+            run_group: Some(format!("optimizer:{}", runtime.session_key)),
+            run_rank: None,
+        },
+    )?;
+
+    Ok(run_name)
+}
+
+fn optimizer_diagnostic_run_name(
+    session_key: &str,
+    completed_generation: usize,
+    window_label: &str,
+) -> String {
+    format!("optimizer-{session_key}-gen-{completed_generation}-{window_label}")
+}
+
+fn attach_incumbent_run_names(
+    runtime: &mut EvolutionRuntime,
+    config: ReplayStrategyConfig,
+    run_names: &IncumbentDiagnosticRuns,
+) {
+    if let Some(incumbent) =
+        runtime.incumbent.as_mut().filter(|candidate| candidate.config == config)
+    {
+        incumbent.saved_run_name = run_names.training_run_name.clone();
+        incumbent.validation_run_name = run_names.validation_run_name.clone();
+        incumbent.test_run_name = run_names.test_run_name.clone();
+    }
+
+    if let Some(archive_candidate) =
+        runtime.elite_archive.iter_mut().find(|candidate| candidate.config == config)
+    {
+        archive_candidate.saved_run_name = run_names.training_run_name.clone();
+        archive_candidate.validation_run_name = run_names.validation_run_name.clone();
+        archive_candidate.test_run_name = run_names.test_run_name.clone();
+    }
+}
+
+fn optimizer_generation_record(runtime: &EvolutionRuntime) -> Result<OptimizerGenerationRecord> {
+    let point = runtime
+        .convergence
+        .last()
+        .expect("generation history requires at least one convergence point");
+    let incumbent = runtime.incumbent.as_ref().expect("generation history requires an incumbent");
+
+    Ok(OptimizerGenerationRecord {
+        session_key: runtime.session_key.clone(),
+        strategy_name: incumbent.config.strategy_name().to_string(),
+        optimization_mode: runtime.search_space.mode.label().to_string(),
+        optimization_objective: runtime.search_space.objective.label().to_string(),
+        root: runtime.test_window.request.root.as_str().to_string(),
+        timeframe: runtime.test_window.request.timeframe.label().to_string(),
+        request_start_at: runtime.optimization_window.request.start.to_rfc3339(),
+        request_end_at: runtime.test_window.request.end.to_rfc3339(),
+        generation: point.generation,
+        generation_budget: runtime.search_space.candidate_budget.count(),
+        survivor_budget: runtime.survivor_budget,
+        total_evaluations: runtime.total_evaluations,
+        best_validation_score: point.best_validation_score,
+        median_validation_score: point.median_validation_score,
+        best_validation_objective: point.best_validation_objective,
+        incumbent_validation_score: point.incumbent_validation_score,
+        incumbent_strategy_signature: strategy_config_signature(incumbent.config)?,
+        incumbent_config_json: serde_json::to_string(&incumbent.config)?,
+        incumbent_validation_realized_pnl: incumbent.validation_realized_pnl,
+        incumbent_validation_closed_trades: incumbent.validation_closed_trades,
+        incumbent_validation_run_name: incumbent.validation_run_name.clone(),
+        incumbent_test_realized_pnl: incumbent.test_realized_pnl,
+        incumbent_test_closed_trades: incumbent.test_closed_trades,
+        incumbent_test_generated_signals: incumbent.test_generated_signals,
+        incumbent_test_blocked_signals: incumbent.test_blocked_signals,
+        incumbent_test_profit_factor: incumbent.test_profit_factor,
+        incumbent_test_expectancy: incumbent.test_expectancy,
+        incumbent_test_average_trade_net_pnl: incumbent.test_average_trade_net_pnl,
+        incumbent_test_run_name: incumbent.test_run_name.clone(),
+        incumbent_test_trade_preview_json: serde_json::to_string(&incumbent.test_trade_preview)?,
+        incumbent_test_recent_signals_json: serde_json::to_string(&incumbent.test_recent_signals)?,
+    })
+}
+
 fn persist_strategy_leaderboard_entries(
     repository: &SqliteRepository,
     records: &[OptimizedStrategyResultRecord],
@@ -2683,6 +2913,16 @@ mod tests {
                 max: 1.5,
                 guess: 0.5,
             },
+            opening_box_rejection_confirmation_buffer_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.0,
+                guess: 0.25,
+            },
+            opening_box_min_rejection_body_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 2.0,
+                guess: 0.5,
+            },
             opening_box_rejection_wick_buffer_points: OptimizationFloatRange {
                 min: 0.0,
                 max: 1.0,
@@ -2804,6 +3044,7 @@ mod tests {
         let (_training, _validation, test) =
             walk_forward_windows(&bars, &request, 70).expect("walk-forward split");
         let mut snapshot = OptimizationSessionSnapshot {
+            session_key: "session-test".to_string(),
             status: OptimizationSessionStatus::Paused,
             root: request.root.as_str().to_string(),
             timeframe: request.timeframe.label().to_string(),
@@ -3071,6 +3312,16 @@ mod tests {
                 max: 1.5,
                 guess: 0.5,
             },
+            opening_box_rejection_confirmation_buffer_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.0,
+                guess: 0.25,
+            },
+            opening_box_min_rejection_body_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 2.0,
+                guess: 0.5,
+            },
             opening_box_rejection_wick_buffer_points: OptimizationFloatRange {
                 min: 0.0,
                 max: 1.0,
@@ -3124,6 +3375,7 @@ mod tests {
                 .expect("sample walk-forward windows");
 
         OptimizationSessionSnapshot {
+            session_key: "sample-session".to_string(),
             status: OptimizationSessionStatus::Paused,
             root: request.root.as_str().to_string(),
             timeframe: request.timeframe.label().to_string(),

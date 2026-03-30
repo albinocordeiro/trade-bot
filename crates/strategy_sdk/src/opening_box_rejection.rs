@@ -5,11 +5,16 @@ use serde::{Deserialize, Serialize};
 use tradebot_domain::{Bar, Signal, SignalSide, StrategyDecision};
 
 const DEFAULT_MINIMUM_REWARD_TO_RISK: f64 = 2.0;
+const DEFAULT_REJECTION_CONFIRMATION_BUFFER_POINTS: f64 = 0.25;
+const DEFAULT_MINIMUM_REJECTION_BODY_POINTS: f64 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OpeningBoxRejectionConfig {
     pub breakout_buffer_points: f64,
     pub midpoint_tolerance_points: f64,
+    pub rejection_confirmation_buffer_points: f64,
+    pub minimum_rejection_body_points: f64,
     pub rejection_wick_buffer_points: f64,
     pub max_retest_bars: usize,
     pub minimum_reward_to_risk: f64,
@@ -20,6 +25,8 @@ impl Default for OpeningBoxRejectionConfig {
         Self {
             breakout_buffer_points: 0.25,
             midpoint_tolerance_points: 0.50,
+            rejection_confirmation_buffer_points: DEFAULT_REJECTION_CONFIRMATION_BUFFER_POINTS,
+            minimum_rejection_body_points: DEFAULT_MINIMUM_REJECTION_BODY_POINTS,
             rejection_wick_buffer_points: 0.25,
             max_retest_bars: 20,
             minimum_reward_to_risk: DEFAULT_MINIMUM_REWARD_TO_RISK,
@@ -114,11 +121,18 @@ impl OpeningBoxRejectionStrategy {
         let entry_reference = bar.close;
         let minimum_reward_to_risk =
             config.minimum_reward_to_risk.max(DEFAULT_MINIMUM_REWARD_TO_RISK);
+        let rejection_confirmation_buffer = config.rejection_confirmation_buffer_points.max(0.0);
+        let minimum_rejection_body_points = config.minimum_rejection_body_points.max(0.0);
         let wick_buffer = config.rejection_wick_buffer_points.max(0.0);
 
         let (stop_loss, take_profit, reward_to_risk) = match breakout.side {
             SignalSide::Long => {
-                if bar.close < midpoint || bar.close <= bar.open {
+                // Require the retest candle to reclaim the midpoint with intent, not just print
+                // a marginal close above it. This makes the rejection quality tunable.
+                if bar.close < midpoint + rejection_confirmation_buffer
+                    || bar.close <= bar.open
+                    || (bar.close - bar.open) < minimum_rejection_body_points
+                {
                     return None;
                 }
 
@@ -133,7 +147,10 @@ impl OpeningBoxRejectionStrategy {
                 (stop_loss, take_profit, reward / risk)
             }
             SignalSide::Short => {
-                if bar.close > midpoint || bar.close >= bar.open {
+                if bar.close > midpoint - rejection_confirmation_buffer
+                    || bar.close >= bar.open
+                    || (bar.open - bar.close) < minimum_rejection_body_points
+                {
                     return None;
                 }
 
@@ -161,11 +178,13 @@ impl OpeningBoxRejectionStrategy {
                 side: breakout.side,
                 confidence: (reward_to_risk / minimum_reward_to_risk.max(1.0)).clamp(0.55, 0.99),
                 rationale: format!(
-                    "opening_box_rejection side={} | box 08:00-08:15 {:.2}-{:.2} | midpoint {:.2} | breakout {:.2} | prior_rth {:.2}-{:.2} | rr {:.2}x",
+                    "opening_box_rejection side={} | box 08:00-08:15 {:.2}-{:.2} | midpoint {:.2} | reclaim {:.2} | body {:.2} | breakout {:.2} | prior_rth {:.2}-{:.2} | rr {:.2}x",
                     side_label(breakout.side),
                     opening_box.low,
                     opening_box.high,
                     midpoint,
+                    rejection_confirmation_buffer,
+                    minimum_rejection_body_points,
                     breakout.breakout_close,
                     prior_rth_levels.low,
                     prior_rth_levels.high,
@@ -425,6 +444,7 @@ mod tests {
         assert_eq!(signal.stop_loss, Some(98.65));
         assert_eq!(signal.take_profit, Some(105.0));
         assert!(signal.signal.rationale.contains("opening_box_rejection"));
+        assert!(signal.signal.rationale.contains("reclaim 0.25"));
     }
 
     #[test]
@@ -440,6 +460,50 @@ mod tests {
             bar(2026, 3, 13, 12, 10, 99.1, 100.0, 99.0, 99.7),
             bar(2026, 3, 13, 12, 15, 100.1, 100.4, 100.0, 100.3),
             bar(2026, 3, 13, 12, 16, 99.1, 100.2, 98.9, 99.8),
+        ];
+
+        let signal = bars.iter().find_map(|bar| strategy.on_bar(&context, bar));
+
+        assert!(signal.is_none());
+    }
+
+    #[test]
+    fn rejects_retests_that_only_peek_above_the_midpoint() {
+        let mut strategy = OpeningBoxRejectionStrategy::new(OpeningBoxRejectionConfig::default());
+        let context = strategy_context();
+
+        let bars = vec![
+            bar(2026, 3, 12, 14, 30, 99.0, 105.0, 99.0, 104.0),
+            bar(2026, 3, 12, 20, 59, 100.0, 103.0, 95.0, 96.0),
+            bar(2026, 3, 13, 12, 0, 99.0, 100.0, 98.5, 99.4),
+            bar(2026, 3, 13, 12, 5, 99.4, 99.8, 98.8, 99.1),
+            bar(2026, 3, 13, 12, 10, 99.1, 100.0, 99.0, 99.7),
+            bar(2026, 3, 13, 12, 15, 100.1, 100.4, 100.0, 100.3),
+            bar(2026, 3, 13, 12, 16, 99.4, 100.1, 98.9, 99.2),
+        ];
+
+        let signal = bars.iter().find_map(|bar| strategy.on_bar(&context, bar));
+
+        assert!(signal.is_none());
+    }
+
+    #[test]
+    fn rejects_retests_with_bodies_that_are_too_small() {
+        let mut strategy = OpeningBoxRejectionStrategy::new(OpeningBoxRejectionConfig {
+            rejection_confirmation_buffer_points: 0.0,
+            minimum_rejection_body_points: 1.0,
+            ..OpeningBoxRejectionConfig::default()
+        });
+        let context = strategy_context();
+
+        let bars = vec![
+            bar(2026, 3, 12, 14, 30, 99.0, 105.0, 99.0, 104.0),
+            bar(2026, 3, 12, 20, 59, 100.0, 103.0, 95.0, 96.0),
+            bar(2026, 3, 13, 12, 0, 99.0, 100.0, 98.5, 99.4),
+            bar(2026, 3, 13, 12, 5, 99.4, 99.8, 98.8, 99.1),
+            bar(2026, 3, 13, 12, 10, 99.1, 100.0, 99.0, 99.7),
+            bar(2026, 3, 13, 12, 15, 100.1, 100.4, 100.0, 100.3),
+            bar(2026, 3, 13, 12, 16, 99.0, 100.2, 98.9, 99.8),
         ];
 
         let signal = bars.iter().find_map(|bar| strategy.on_bar(&context, bar));

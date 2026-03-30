@@ -229,6 +229,10 @@ fn opening_box_rejection_overview_lines(config: ReplayStrategyConfig) -> Vec<Str
             config.breakout_buffer_points, config.midpoint_tolerance_points
         ),
         format!(
+            "Reclaim {:.2} | min body {:.2}",
+            config.rejection_confirmation_buffer_points, config.minimum_rejection_body_points
+        ),
+        format!(
             "Wick buffer {:.2} | max retest {}",
             config.rejection_wick_buffer_points, config.max_retest_bars
         ),
@@ -246,6 +250,10 @@ fn opening_box_rejection_detail_lines(config: ReplayStrategyConfig) -> Vec<Strin
         format!(
             "Breakout buffer {:.2} | midpoint tolerance {:.2}",
             config.breakout_buffer_points, config.midpoint_tolerance_points
+        ),
+        format!(
+            "Reclaim buffer {:.2} | min rejection body {:.2}",
+            config.rejection_confirmation_buffer_points, config.minimum_rejection_body_points
         ),
         format!(
             "Rejection wick buffer {:.2} | max retest {} bars",

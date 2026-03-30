@@ -2,7 +2,8 @@ mod repository;
 
 pub use repository::{
     BacktestRunMetadata, MarketDataRange, OperatorSnapshot, OptimizedStrategyResultRecord,
-    PaperTradingSessionRecord, SqliteHistoricalSource, SqliteRepository, StoredMarketBar,
-    StoredOptimizedStrategyResult, StoredPaperTradingSession, StoredPaperTradingSessionEvent,
-    StoredRunSummary, StoredSignalCard, StoredTradeRecord,
+    OptimizerGenerationRecord, PaperTradingSessionRecord, SqliteHistoricalSource, SqliteRepository,
+    StoredMarketBar, StoredOptimizedStrategyResult, StoredOptimizerGenerationRecord,
+    StoredPaperTradingSession, StoredPaperTradingSessionEvent, StoredRunSummary, StoredSignalCard,
+    StoredTradeRecord,
 };

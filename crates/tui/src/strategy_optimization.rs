@@ -219,6 +219,8 @@ pub struct OptimizationSearchSpace {
     pub entry_level_ratio: OptimizationFloatRange,
     pub opening_box_breakout_buffer_points: OptimizationFloatRange,
     pub opening_box_midpoint_tolerance_points: OptimizationFloatRange,
+    pub opening_box_rejection_confirmation_buffer_points: OptimizationFloatRange,
+    pub opening_box_min_rejection_body_points: OptimizationFloatRange,
     pub opening_box_rejection_wick_buffer_points: OptimizationFloatRange,
     pub opening_box_max_retest_bars: OptimizationIntegerRange,
     pub short_window: OptimizationIntegerRange,
@@ -267,6 +269,14 @@ impl OptimizationSearchSpace {
                         .opening_box_midpoint_tolerance_points
                         .guess
                         .max(0.0),
+                    rejection_confirmation_buffer_points: self
+                        .opening_box_rejection_confirmation_buffer_points
+                        .guess
+                        .max(0.0),
+                    minimum_rejection_body_points: self
+                        .opening_box_min_rejection_body_points
+                        .guess
+                        .max(0.0),
                     rejection_wick_buffer_points: self
                         .opening_box_rejection_wick_buffer_points
                         .guess
@@ -299,6 +309,8 @@ struct RawOptimizationSearchSpace {
     entry_level_ratio: OptimizationFloatRange,
     opening_box_breakout_buffer_points: Option<OptimizationFloatRange>,
     opening_box_midpoint_tolerance_points: Option<OptimizationFloatRange>,
+    opening_box_rejection_confirmation_buffer_points: Option<OptimizationFloatRange>,
+    opening_box_min_rejection_body_points: Option<OptimizationFloatRange>,
     opening_box_rejection_wick_buffer_points: Option<OptimizationFloatRange>,
     opening_box_max_retest_bars: Option<OptimizationIntegerRange>,
     short_window: OptimizationIntegerRange,
@@ -357,6 +369,20 @@ impl<'de> Deserialize<'de> for OptimizationSearchSpace {
                     min: 0.0,
                     max: 1.5,
                     guess: opening_box_defaults.midpoint_tolerance_points,
+                }),
+            opening_box_rejection_confirmation_buffer_points: raw
+                .opening_box_rejection_confirmation_buffer_points
+                .unwrap_or(OptimizationFloatRange {
+                    min: 0.0,
+                    max: 1.0,
+                    guess: opening_box_defaults.rejection_confirmation_buffer_points,
+                }),
+            opening_box_min_rejection_body_points: raw
+                .opening_box_min_rejection_body_points
+                .unwrap_or(OptimizationFloatRange {
+                    min: 0.0,
+                    max: 2.0,
+                    guess: opening_box_defaults.minimum_rejection_body_points,
                 }),
             opening_box_rejection_wick_buffer_points: raw
                 .opening_box_rejection_wick_buffer_points
@@ -547,6 +573,8 @@ pub struct OptimizationGenerationPoint {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptimizationSessionSnapshot {
+    #[serde(default)]
+    pub session_key: String,
     pub status: OptimizationSessionStatus,
     pub root: String,
     pub timeframe: String,
@@ -641,6 +669,12 @@ pub(crate) enum OptimizationField {
     OpeningBoxMidpointToleranceMin,
     OpeningBoxMidpointToleranceMax,
     OpeningBoxMidpointToleranceGuess,
+    OpeningBoxReclaimBufferMin,
+    OpeningBoxReclaimBufferMax,
+    OpeningBoxReclaimBufferGuess,
+    OpeningBoxMinBodyMin,
+    OpeningBoxMinBodyMax,
+    OpeningBoxMinBodyGuess,
     OpeningBoxWickBufferMin,
     OpeningBoxWickBufferMax,
     OpeningBoxWickBufferGuess,
@@ -690,6 +724,12 @@ impl OptimizationField {
             Self::OpeningBoxMidpointToleranceMin => "Midpoint tolerance range start",
             Self::OpeningBoxMidpointToleranceMax => "Midpoint tolerance range end",
             Self::OpeningBoxMidpointToleranceGuess => "Midpoint tolerance initial guess",
+            Self::OpeningBoxReclaimBufferMin => "Reclaim buffer range start",
+            Self::OpeningBoxReclaimBufferMax => "Reclaim buffer range end",
+            Self::OpeningBoxReclaimBufferGuess => "Reclaim buffer initial guess",
+            Self::OpeningBoxMinBodyMin => "Min rejection body range start",
+            Self::OpeningBoxMinBodyMax => "Min rejection body range end",
+            Self::OpeningBoxMinBodyGuess => "Min rejection body initial guess",
             Self::OpeningBoxWickBufferMin => "Rejection wick buffer range start",
             Self::OpeningBoxWickBufferMax => "Rejection wick buffer range end",
             Self::OpeningBoxWickBufferGuess => "Rejection wick buffer initial guess",
@@ -754,6 +794,16 @@ impl OptimizationField {
             | Self::OpeningBoxMidpointToleranceMax
             | Self::OpeningBoxMidpointToleranceGuess => {
                 "Touch allowance around the opening-box midpoint when waiting for the retest."
+            }
+            Self::OpeningBoxReclaimBufferMin
+            | Self::OpeningBoxReclaimBufferMax
+            | Self::OpeningBoxReclaimBufferGuess => {
+                "How far the rejection candle must close back beyond the midpoint before the reclaim counts as valid."
+            }
+            Self::OpeningBoxMinBodyMin
+            | Self::OpeningBoxMinBodyMax
+            | Self::OpeningBoxMinBodyGuess => {
+                "Minimum candle body size in the breakout direction on the rejection bar. Larger values filter weaker midpoint rejections."
             }
             Self::OpeningBoxWickBufferMin
             | Self::OpeningBoxWickBufferMax
@@ -823,6 +873,42 @@ pub(crate) enum OptimizationAction {
     ApplyOptimizedConfig(ReplayStrategyConfig),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OptimizationPanelFocus {
+    Form,
+    Session,
+    Archive,
+    Incumbent,
+}
+
+impl OptimizationPanelFocus {
+    const ALL: [OptimizationPanelFocus; 4] = [
+        OptimizationPanelFocus::Form,
+        OptimizationPanelFocus::Session,
+        OptimizationPanelFocus::Archive,
+        OptimizationPanelFocus::Incumbent,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Form => "form",
+            Self::Session => "session",
+            Self::Archive => "archive",
+            Self::Incumbent => "incumbent",
+        }
+    }
+
+    fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|candidate| *candidate == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    fn previous(self) -> Self {
+        let index = Self::ALL.iter().position(|candidate| *candidate == self).unwrap_or(0);
+        Self::ALL[(index + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct StrategyOptimizationState {
     strategy_config: ReplayStrategyConfig,
@@ -843,6 +929,8 @@ pub(crate) struct StrategyOptimizationState {
     entry_level_ratio: OptimizationFloatRange,
     opening_box_breakout_buffer_points: OptimizationFloatRange,
     opening_box_midpoint_tolerance_points: OptimizationFloatRange,
+    opening_box_rejection_confirmation_buffer_points: OptimizationFloatRange,
+    opening_box_min_rejection_body_points: OptimizationFloatRange,
     opening_box_rejection_wick_buffer_points: OptimizationFloatRange,
     opening_box_max_retest_bars: OptimizationIntegerRange,
     short_window: OptimizationIntegerRange,
@@ -850,11 +938,15 @@ pub(crate) struct StrategyOptimizationState {
     stop_loss_points: OptimizationFloatRange,
     reward_multiple: OptimizationFloatRange,
     selected_field: OptimizationField,
+    focused_panel: OptimizationPanelFocus,
     edit_buffer: Option<String>,
     status_message: Option<String>,
     optimizer_session: Option<OptimizationSessionSnapshot>,
     applied_candidate: Option<OptimizationCandidate>,
     applied_replay_focus: AppliedReplayFocus,
+    session_scroll_offset: usize,
+    archive_scroll_offset: usize,
+    incumbent_scroll_offset: usize,
 }
 
 impl StrategyOptimizationState {
@@ -904,6 +996,16 @@ impl StrategyOptimizationState {
                 max: 1.5,
                 guess: opening_box_defaults.midpoint_tolerance_points,
             },
+            opening_box_rejection_confirmation_buffer_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 1.0,
+                guess: opening_box_defaults.rejection_confirmation_buffer_points,
+            },
+            opening_box_min_rejection_body_points: OptimizationFloatRange {
+                min: 0.0,
+                max: 2.0,
+                guess: opening_box_defaults.minimum_rejection_body_points,
+            },
             opening_box_rejection_wick_buffer_points: OptimizationFloatRange {
                 min: 0.0,
                 max: 1.0,
@@ -919,11 +1021,15 @@ impl StrategyOptimizationState {
             stop_loss_points: OptimizationFloatRange { min: 4.0, max: 16.0, guess: 8.0 },
             reward_multiple: OptimizationFloatRange { min: 0.75, max: 3.0, guess: 1.5 },
             selected_field: OptimizationField::Mode,
+            focused_panel: OptimizationPanelFocus::Form,
             edit_buffer: None,
             status_message: None,
             optimizer_session: None,
             applied_candidate: None,
             applied_replay_focus: AppliedReplayFocus::Test,
+            session_scroll_offset: 0,
+            archive_scroll_offset: 0,
+            incumbent_scroll_offset: 0,
         };
         state.load_strategy_defaults(config);
         state
@@ -962,6 +1068,10 @@ impl StrategyOptimizationState {
 
     pub(crate) fn selected_field(&self) -> OptimizationField {
         self.selected_field
+    }
+
+    pub(crate) fn focused_panel(&self) -> OptimizationPanelFocus {
+        self.focused_panel
     }
 
     pub(crate) fn selected_field_help(&self) -> &'static str {
@@ -1074,6 +1184,9 @@ impl StrategyOptimizationState {
             entry_level_ratio: self.entry_level_ratio,
             opening_box_breakout_buffer_points: self.opening_box_breakout_buffer_points,
             opening_box_midpoint_tolerance_points: self.opening_box_midpoint_tolerance_points,
+            opening_box_rejection_confirmation_buffer_points: self
+                .opening_box_rejection_confirmation_buffer_points,
+            opening_box_min_rejection_body_points: self.opening_box_min_rejection_body_points,
             opening_box_rejection_wick_buffer_points: self.opening_box_rejection_wick_buffer_points,
             opening_box_max_retest_bars: self.opening_box_max_retest_bars,
             short_window: self.short_window,
@@ -1087,6 +1200,7 @@ impl StrategyOptimizationState {
         self.restore_search_space(snapshot.search_space);
         self.status_message = None;
         self.optimizer_session = Some(snapshot);
+        self.reset_panel_scroll();
     }
 
     pub(crate) fn set_error(&mut self, error: impl Into<String>) {
@@ -1105,6 +1219,7 @@ impl StrategyOptimizationState {
         self.clear_applied_candidate();
         self.optimizer_session = None;
         self.load_strategy_defaults(config);
+        self.reset_panel_scroll();
         self.status_message = Some(
             "Strategy changed. The optimizer will start a fresh search from the new form values."
                 .to_string(),
@@ -1115,6 +1230,7 @@ impl StrategyOptimizationState {
         self.clear_applied_candidate();
         self.optimizer_session = None;
         self.load_strategy_defaults(config);
+        self.reset_panel_scroll();
         self.status_message = Some(
             "Strategy values changed. The next optimization run will seed from the updated form."
                 .to_string(),
@@ -1125,12 +1241,46 @@ impl StrategyOptimizationState {
         self.incumbent_candidate().is_some()
     }
 
+    pub(crate) fn form_scroll_offset(&self, visible_height: usize) -> usize {
+        let selected_index = self
+            .visible_fields()
+            .iter()
+            .position(|candidate| *candidate == self.selected_field)
+            .unwrap_or(0);
+        selected_index.saturating_sub(visible_height.saturating_sub(2))
+    }
+
+    pub(crate) fn panel_scroll_offset(&self, panel: OptimizationPanelFocus) -> usize {
+        match panel {
+            OptimizationPanelFocus::Form => 0,
+            OptimizationPanelFocus::Session => self.session_scroll_offset,
+            OptimizationPanelFocus::Archive => self.archive_scroll_offset,
+            OptimizationPanelFocus::Incumbent => self.incumbent_scroll_offset,
+        }
+    }
+
     pub(crate) fn handle_key(&mut self, key_code: KeyCode) -> OptimizationAction {
         if self.is_editing() {
             return self.handle_edit_key(key_code);
         }
 
         match key_code {
+            KeyCode::Char('[') => {
+                self.focused_panel = self.focused_panel.previous();
+                self.status_message = Some(format!(
+                    "Focused the {} panel for scrolling.",
+                    self.focused_panel.label()
+                ));
+                OptimizationAction::Redraw
+            }
+            KeyCode::Char(']') => {
+                self.focused_panel = self.focused_panel.next();
+                self.status_message = Some(format!(
+                    "Focused the {} panel for scrolling.",
+                    self.focused_panel.label()
+                ));
+                OptimizationAction::Redraw
+            }
             KeyCode::Char('s') => {
                 if self.is_running() {
                     self.status_message =
@@ -1145,11 +1295,35 @@ impl StrategyOptimizationState {
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.selected_field = self.previous_visible_field();
+                if self.focused_panel == OptimizationPanelFocus::Form {
+                    self.selected_field = self.previous_visible_field();
+                } else {
+                    self.scroll_focused_panel_up(1);
+                }
                 OptimizationAction::Redraw
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.selected_field = self.next_visible_field();
+                if self.focused_panel == OptimizationPanelFocus::Form {
+                    self.selected_field = self.next_visible_field();
+                } else {
+                    self.scroll_focused_panel_down(1);
+                }
+                OptimizationAction::Redraw
+            }
+            KeyCode::PageUp => {
+                if self.focused_panel == OptimizationPanelFocus::Form {
+                    self.selected_field = self.previous_visible_field();
+                } else {
+                    self.scroll_focused_panel_up(8);
+                }
+                OptimizationAction::Redraw
+            }
+            KeyCode::PageDown => {
+                if self.focused_panel == OptimizationPanelFocus::Form {
+                    self.selected_field = self.next_visible_field();
+                } else {
+                    self.scroll_focused_panel_down(8);
+                }
                 OptimizationAction::Redraw
             }
             KeyCode::Left if self.selected_field == OptimizationField::Mode => {
@@ -1328,6 +1502,42 @@ impl StrategyOptimizationState {
         }
     }
 
+    fn reset_panel_scroll(&mut self) {
+        self.session_scroll_offset = 0;
+        self.archive_scroll_offset = 0;
+        self.incumbent_scroll_offset = 0;
+    }
+
+    fn scroll_focused_panel_up(&mut self, amount: usize) {
+        match self.focused_panel {
+            OptimizationPanelFocus::Form => {}
+            OptimizationPanelFocus::Session => {
+                self.session_scroll_offset = self.session_scroll_offset.saturating_sub(amount);
+            }
+            OptimizationPanelFocus::Archive => {
+                self.archive_scroll_offset = self.archive_scroll_offset.saturating_sub(amount);
+            }
+            OptimizationPanelFocus::Incumbent => {
+                self.incumbent_scroll_offset = self.incumbent_scroll_offset.saturating_sub(amount);
+            }
+        }
+    }
+
+    fn scroll_focused_panel_down(&mut self, amount: usize) {
+        match self.focused_panel {
+            OptimizationPanelFocus::Form => {}
+            OptimizationPanelFocus::Session => {
+                self.session_scroll_offset = self.session_scroll_offset.saturating_add(amount);
+            }
+            OptimizationPanelFocus::Archive => {
+                self.archive_scroll_offset = self.archive_scroll_offset.saturating_add(amount);
+            }
+            OptimizationPanelFocus::Incumbent => {
+                self.incumbent_scroll_offset = self.incumbent_scroll_offset.saturating_add(amount);
+            }
+        }
+    }
+
     fn apply_edit_buffer(&mut self) -> OptimizationAction {
         let Some(buffer) = self.edit_buffer.take() else {
             return OptimizationAction::None;
@@ -1429,6 +1639,24 @@ impl StrategyOptimizationState {
                     self.opening_box_midpoint_tolerance_points.guess = value.max(0.0);
                 })
             }
+            OptimizationField::OpeningBoxReclaimBufferMin => parse_float(trimmed).map(|value| {
+                self.opening_box_rejection_confirmation_buffer_points.min = value.max(0.0);
+            }),
+            OptimizationField::OpeningBoxReclaimBufferMax => parse_float(trimmed).map(|value| {
+                self.opening_box_rejection_confirmation_buffer_points.max = value.max(0.0);
+            }),
+            OptimizationField::OpeningBoxReclaimBufferGuess => parse_float(trimmed).map(|value| {
+                self.opening_box_rejection_confirmation_buffer_points.guess = value.max(0.0);
+            }),
+            OptimizationField::OpeningBoxMinBodyMin => parse_float(trimmed).map(|value| {
+                self.opening_box_min_rejection_body_points.min = value.max(0.0);
+            }),
+            OptimizationField::OpeningBoxMinBodyMax => parse_float(trimmed).map(|value| {
+                self.opening_box_min_rejection_body_points.max = value.max(0.0);
+            }),
+            OptimizationField::OpeningBoxMinBodyGuess => parse_float(trimmed).map(|value| {
+                self.opening_box_min_rejection_body_points.guess = value.max(0.0);
+            }),
             OptimizationField::OpeningBoxWickBufferMin => parse_float(trimmed).map(|value| {
                 self.opening_box_rejection_wick_buffer_points.min = value.max(0.0);
             }),
@@ -1541,6 +1769,24 @@ impl StrategyOptimizationState {
             OptimizationField::OpeningBoxMidpointToleranceGuess => {
                 format!("{:.2}", self.opening_box_midpoint_tolerance_points.guess)
             }
+            OptimizationField::OpeningBoxReclaimBufferMin => {
+                format!("{:.2}", self.opening_box_rejection_confirmation_buffer_points.min)
+            }
+            OptimizationField::OpeningBoxReclaimBufferMax => {
+                format!("{:.2}", self.opening_box_rejection_confirmation_buffer_points.max)
+            }
+            OptimizationField::OpeningBoxReclaimBufferGuess => {
+                format!("{:.2}", self.opening_box_rejection_confirmation_buffer_points.guess)
+            }
+            OptimizationField::OpeningBoxMinBodyMin => {
+                format!("{:.2}", self.opening_box_min_rejection_body_points.min)
+            }
+            OptimizationField::OpeningBoxMinBodyMax => {
+                format!("{:.2}", self.opening_box_min_rejection_body_points.max)
+            }
+            OptimizationField::OpeningBoxMinBodyGuess => {
+                format!("{:.2}", self.opening_box_min_rejection_body_points.guess)
+            }
             OptimizationField::OpeningBoxWickBufferMin => {
                 format!("{:.2}", self.opening_box_rejection_wick_buffer_points.min)
             }
@@ -1624,6 +1870,12 @@ impl StrategyOptimizationState {
                 OptimizationField::OpeningBoxMidpointToleranceMin,
                 OptimizationField::OpeningBoxMidpointToleranceMax,
                 OptimizationField::OpeningBoxMidpointToleranceGuess,
+                OptimizationField::OpeningBoxReclaimBufferMin,
+                OptimizationField::OpeningBoxReclaimBufferMax,
+                OptimizationField::OpeningBoxReclaimBufferGuess,
+                OptimizationField::OpeningBoxMinBodyMin,
+                OptimizationField::OpeningBoxMinBodyMax,
+                OptimizationField::OpeningBoxMinBodyGuess,
                 OptimizationField::OpeningBoxWickBufferMin,
                 OptimizationField::OpeningBoxWickBufferMax,
                 OptimizationField::OpeningBoxWickBufferGuess,
@@ -1693,6 +1945,10 @@ impl StrategyOptimizationState {
         self.opening_box_breakout_buffer_points = search_space.opening_box_breakout_buffer_points;
         self.opening_box_midpoint_tolerance_points =
             search_space.opening_box_midpoint_tolerance_points;
+        self.opening_box_rejection_confirmation_buffer_points =
+            search_space.opening_box_rejection_confirmation_buffer_points;
+        self.opening_box_min_rejection_body_points =
+            search_space.opening_box_min_rejection_body_points;
         self.opening_box_rejection_wick_buffer_points =
             search_space.opening_box_rejection_wick_buffer_points;
         self.opening_box_max_retest_bars = search_space.opening_box_max_retest_bars;
@@ -1761,6 +2017,12 @@ impl StrategyOptimizationState {
                         | OptimizationField::OpeningBoxMidpointToleranceMin
                         | OptimizationField::OpeningBoxMidpointToleranceMax
                         | OptimizationField::OpeningBoxMidpointToleranceGuess
+                        | OptimizationField::OpeningBoxReclaimBufferMin
+                        | OptimizationField::OpeningBoxReclaimBufferMax
+                        | OptimizationField::OpeningBoxReclaimBufferGuess
+                        | OptimizationField::OpeningBoxMinBodyMin
+                        | OptimizationField::OpeningBoxMinBodyMax
+                        | OptimizationField::OpeningBoxMinBodyGuess
                         | OptimizationField::OpeningBoxWickBufferMin
                         | OptimizationField::OpeningBoxWickBufferMax
                         | OptimizationField::OpeningBoxWickBufferGuess
@@ -1778,26 +2040,43 @@ impl StrategyOptimizationState {
             }
             ReplayStrategyConfig::OpeningBoxRejection(config) => {
                 self.opening_box_breakout_buffer_points = OptimizationFloatRange {
-                    min: (config.breakout_buffer_points * 0.5).max(0.0),
-                    max: (config.breakout_buffer_points * 2.0)
-                        .max(config.breakout_buffer_points + 0.1),
+                    min: 0.0,
+                    max: (config.breakout_buffer_points * 4.0)
+                        .max(config.breakout_buffer_points + 0.5)
+                        .max(1.5),
                     guess: config.breakout_buffer_points,
                 };
                 self.opening_box_midpoint_tolerance_points = OptimizationFloatRange {
-                    min: (config.midpoint_tolerance_points * 0.5).max(0.0),
+                    min: 0.0,
                     max: (config.midpoint_tolerance_points * 2.0)
-                        .max(config.midpoint_tolerance_points + 0.1),
+                        .max(config.midpoint_tolerance_points + 0.25)
+                        .max(1.0),
                     guess: config.midpoint_tolerance_points,
                 };
+                self.opening_box_rejection_confirmation_buffer_points = OptimizationFloatRange {
+                    min: 0.0,
+                    max: (config.rejection_confirmation_buffer_points * 4.0)
+                        .max(config.rejection_confirmation_buffer_points + 0.25)
+                        .max(1.0),
+                    guess: config.rejection_confirmation_buffer_points,
+                };
+                self.opening_box_min_rejection_body_points = OptimizationFloatRange {
+                    min: 0.0,
+                    max: (config.minimum_rejection_body_points * 4.0)
+                        .max(config.minimum_rejection_body_points + 0.5)
+                        .max(2.0),
+                    guess: config.minimum_rejection_body_points,
+                };
                 self.opening_box_rejection_wick_buffer_points = OptimizationFloatRange {
-                    min: (config.rejection_wick_buffer_points * 0.5).max(0.0),
-                    max: (config.rejection_wick_buffer_points * 2.0)
-                        .max(config.rejection_wick_buffer_points + 0.1),
+                    min: 0.0,
+                    max: (config.rejection_wick_buffer_points * 6.0)
+                        .max(config.rejection_wick_buffer_points + 0.5)
+                        .max(2.0),
                     guess: config.rejection_wick_buffer_points,
                 };
                 self.opening_box_max_retest_bars = OptimizationIntegerRange {
-                    min: (config.max_retest_bars / 2).max(1),
-                    max: (config.max_retest_bars.saturating_mul(2)).max(config.max_retest_bars + 1),
+                    min: 1,
+                    max: (config.max_retest_bars.saturating_mul(2)).max(24),
                     guess: config.max_retest_bars.max(1),
                 };
                 self.selected_field = if self.visible_fields().contains(&self.selected_field) {
@@ -1852,8 +2131,9 @@ mod tests {
     use super::{
         OptimizationAction, OptimizationCandidate, OptimizationCandidateBudget, OptimizationField,
         OptimizationGenerationPoint, OptimizationMode, OptimizationObjective,
-        OptimizationSessionSnapshot, OptimizationSessionStatus, OptimizationSignalPreview,
-        OptimizationTradePreview, OptimizationWindow, StrategyOptimizationState,
+        OptimizationPanelFocus, OptimizationSessionSnapshot, OptimizationSessionStatus,
+        OptimizationSignalPreview, OptimizationTradePreview, OptimizationWindow,
+        StrategyOptimizationState,
     };
     use crate::strategy_form::ReplayStrategyConfig;
     use chrono::{TimeZone, Utc};
@@ -2076,6 +2356,63 @@ mod tests {
         assert_eq!(restored.reward_multiple.max, 4.5);
     }
 
+    #[test]
+    fn bracket_keys_cycle_panel_focus() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+
+        assert_eq!(state.focused_panel(), OptimizationPanelFocus::Form);
+
+        state.handle_key(KeyCode::Char(']'));
+        assert_eq!(state.focused_panel(), OptimizationPanelFocus::Session);
+
+        state.handle_key(KeyCode::Char(']'));
+        assert_eq!(state.focused_panel(), OptimizationPanelFocus::Archive);
+
+        state.handle_key(KeyCode::Char(']'));
+        assert_eq!(state.focused_panel(), OptimizationPanelFocus::Incumbent);
+
+        state.handle_key(KeyCode::Char(']'));
+        assert_eq!(state.focused_panel(), OptimizationPanelFocus::Form);
+
+        state.handle_key(KeyCode::Char('['));
+        assert_eq!(state.focused_panel(), OptimizationPanelFocus::Incumbent);
+    }
+
+    #[test]
+    fn non_form_focus_scrolls_instead_of_changing_field_selection() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+        state.load_optimizer_session(sample_session(OptimizationSessionStatus::Paused));
+        let selected_field = state.selected_field();
+
+        state.handle_key(KeyCode::Char(']'));
+        assert_eq!(state.focused_panel(), OptimizationPanelFocus::Session);
+
+        state.handle_key(KeyCode::Down);
+        assert_eq!(state.selected_field(), selected_field);
+        assert_eq!(state.panel_scroll_offset(OptimizationPanelFocus::Session), 1);
+
+        state.handle_key(KeyCode::PageDown);
+        assert_eq!(state.panel_scroll_offset(OptimizationPanelFocus::Session), 9);
+    }
+
+    #[test]
+    fn form_focus_keeps_arrow_navigation_on_fields() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+
+        assert_eq!(state.focused_panel(), OptimizationPanelFocus::Form);
+        assert_eq!(state.selected_field(), OptimizationField::Mode);
+
+        state.handle_key(KeyCode::Down);
+        assert_eq!(state.selected_field(), OptimizationField::Objective);
+        assert_eq!(state.panel_scroll_offset(OptimizationPanelFocus::Session), 0);
+    }
+
     fn sample_session(status: OptimizationSessionStatus) -> OptimizationSessionSnapshot {
         let candidate = OptimizationCandidate {
             training_rank: 1,
@@ -2188,6 +2525,7 @@ mod tests {
         };
 
         OptimizationSessionSnapshot {
+            session_key: "sample-session".to_string(),
             status,
             root: "MES".to_string(),
             timeframe: "1m".to_string(),
