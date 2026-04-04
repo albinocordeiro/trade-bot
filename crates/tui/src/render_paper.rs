@@ -32,7 +32,7 @@ pub(crate) fn draw_paper_trading_body(
         )]
     } else {
         let mut lines = vec![
-            Line::from("Controls: j/k move | s start selected | x stop selected | r refresh")
+            Line::from("Controls: j/k move | s start | a run loop | x stop | r refresh")
                 .style(Style::default().fg(Color::Cyan)),
             Line::from(""),
         ];
@@ -83,7 +83,14 @@ pub(crate) fn draw_paper_trading_body(
 
     let detail_lines = paper_trading
         .selected_session()
-        .map(|session| paper_trading_detail_lines(session, paper_trading.status_message()))
+        .map(|session| {
+            paper_trading_detail_lines(
+                session,
+                paper_trading.status_message(),
+                paper_trading.active_runtime_session_id(),
+                paper_trading.active_runtime_pid(),
+            )
+        })
         .unwrap_or_else(|| {
             vec![Line::from("Select or create a paper session to inspect it here.")]
         });
@@ -112,6 +119,8 @@ pub(crate) fn draw_paper_trading_body(
 fn paper_trading_detail_lines(
     session: &StoredPaperTradingSession,
     status_message: Option<&str>,
+    active_runtime_session_id: Option<i64>,
+    active_runtime_pid: Option<u32>,
 ) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(format!(
@@ -132,7 +141,7 @@ fn paper_trading_detail_lines(
         Line::from(format!("Created: {}", session.created_at)),
         Line::from(format!("Updated: {}", session.updated_at)),
         Line::from(
-            "Workflow: create from Leaderboard -> press s here to start -> use this tab to inspect bars/events.",
+            "Workflow: create from Leaderboard -> press s to start -> press a to launch the runtime loop -> inspect bars/events here.",
         )
         .style(Style::default().fg(Color::Cyan)),
         Line::from(
@@ -157,6 +166,19 @@ fn paper_trading_detail_lines(
             Line::from(format!("Operator status: {status_message}"))
                 .style(Style::default().fg(Color::Yellow).bold()),
         );
+    }
+    if active_runtime_session_id == Some(session.id) {
+        lines.push(
+            Line::from(format!(
+                "Runtime loop: active in this TUI process{}",
+                active_runtime_pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
+            ))
+            .style(Style::default().fg(Color::Green).bold()),
+        );
+    } else {
+        lines.push(Line::from(
+            "Runtime loop: not active in this TUI yet. Press a to launch it here.",
+        ));
     }
 
     lines

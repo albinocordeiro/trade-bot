@@ -2,6 +2,7 @@ use crate::cli::PaperCommand;
 use crate::config::AppConfig;
 use crate::provider_runtime::{load_provider_account_snapshot, load_provider_recent_bars};
 use anyhow::{Result, bail};
+use std::process::{Child, Command as ProcessCommand, Stdio};
 use tradebot_domain::{Bar, OrderSide, Timeframe, TradingEnvironment, TradingProvider};
 use tradebot_storage::SqliteRepository;
 
@@ -237,4 +238,35 @@ pub(super) fn load_recent_bars_for_tui(
     let root = parse_paper_session_root(&session)?;
     let timeframe = session::parse_paper_session_timeframe(&session)?;
     load_provider_recent_bars(config, &session, root, timeframe, limit)
+}
+
+pub(super) fn spawn_paper_runtime_for_tui(
+    config: &AppConfig,
+    session_id: i64,
+    poll_seconds: u64,
+    bootstrap_bars: usize,
+) -> Result<Child> {
+    let executable = std::env::current_exe()?;
+    let mut command = ProcessCommand::new(executable);
+
+    if std::path::Path::new("tradebot.toml").exists() {
+        command.arg("--config").arg("tradebot.toml");
+    }
+
+    command
+        .arg("--database")
+        .arg(&config.storage.database_path)
+        .arg("paper")
+        .arg("run")
+        .arg("--session-id")
+        .arg(session_id.to_string())
+        .arg("--poll-seconds")
+        .arg(poll_seconds.to_string())
+        .arg("--bootstrap-bars")
+        .arg(bootstrap_bars.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    Ok(command.spawn()?)
 }

@@ -9,6 +9,7 @@ pub(crate) enum PaperTradingAction {
     Redraw,
     RefreshRequested,
     StartSelected(i64),
+    RunSelected(i64),
     StopSelected(i64),
 }
 
@@ -17,6 +18,8 @@ pub(crate) struct PaperTradingState {
     sessions: Vec<StoredPaperTradingSession>,
     session_events: Vec<StoredPaperTradingSessionEvent>,
     recent_bars: Vec<Bar>,
+    active_runtime_session_id: Option<i64>,
+    active_runtime_pid: Option<u32>,
     selected_index: usize,
     status_message: Option<String>,
 }
@@ -27,6 +30,8 @@ impl PaperTradingState {
             sessions,
             session_events: Vec::new(),
             recent_bars: Vec::new(),
+            active_runtime_session_id: None,
+            active_runtime_pid: None,
             selected_index: 0,
             status_message: None,
         }
@@ -56,8 +61,26 @@ impl PaperTradingState {
         self.status_message.as_deref()
     }
 
+    pub(crate) fn active_runtime_session_id(&self) -> Option<i64> {
+        self.active_runtime_session_id
+    }
+
+    pub(crate) fn active_runtime_pid(&self) -> Option<u32> {
+        self.active_runtime_pid
+    }
+
     pub(crate) fn set_status(&mut self, status_message: impl Into<String>) {
         self.status_message = Some(status_message.into());
+    }
+
+    pub(crate) fn mark_runtime_started(&mut self, session_id: i64, pid: u32) {
+        self.active_runtime_session_id = Some(session_id);
+        self.active_runtime_pid = Some(pid);
+    }
+
+    pub(crate) fn clear_runtime_process(&mut self) {
+        self.active_runtime_session_id = None;
+        self.active_runtime_pid = None;
     }
 
     pub(crate) fn refresh(
@@ -136,6 +159,10 @@ impl PaperTradingState {
                 .selected_session()
                 .map(|session| PaperTradingAction::StartSelected(session.id))
                 .unwrap_or(PaperTradingAction::None),
+            KeyCode::Char('a') => self
+                .selected_session()
+                .map(|session| PaperTradingAction::RunSelected(session.id))
+                .unwrap_or(PaperTradingAction::None),
             KeyCode::Char('x') => self
                 .selected_session()
                 .map(|session| PaperTradingAction::StopSelected(session.id))
@@ -205,13 +232,14 @@ mod tests {
     }
 
     #[test]
-    fn navigates_and_returns_start_and_stop_actions() {
+    fn navigates_and_returns_start_run_and_stop_actions() {
         let mut state = PaperTradingState::new(vec![
             session(1, PaperTradingSessionStatus::Configured),
             session(2, PaperTradingSessionStatus::Running),
         ]);
 
         assert_eq!(state.handle_key(KeyCode::Char('s')), PaperTradingAction::StartSelected(1));
+        assert_eq!(state.handle_key(KeyCode::Char('a')), PaperTradingAction::RunSelected(1));
         assert_eq!(state.handle_key(KeyCode::Down), PaperTradingAction::Redraw);
         assert_eq!(state.selected_index(), 1);
         assert_eq!(state.handle_key(KeyCode::Char('x')), PaperTradingAction::StopSelected(2));
@@ -232,5 +260,19 @@ mod tests {
         assert_eq!(state.selected_recent_bars().len(), 1);
         assert_eq!(state.selected_session_events()[0].message, "runtime bootstrapped");
         assert!(state.status_message().is_none());
+    }
+
+    #[test]
+    fn runtime_tracking_can_be_started_and_cleared() {
+        let mut state =
+            PaperTradingState::new(vec![session(1, PaperTradingSessionStatus::Configured)]);
+
+        state.mark_runtime_started(1, 12345);
+        assert_eq!(state.active_runtime_session_id(), Some(1));
+        assert_eq!(state.active_runtime_pid(), Some(12345));
+
+        state.clear_runtime_process();
+        assert_eq!(state.active_runtime_session_id(), None);
+        assert_eq!(state.active_runtime_pid(), None);
     }
 }

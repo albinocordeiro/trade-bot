@@ -28,6 +28,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     path::PathBuf,
+    process::Child,
     time::{Duration, Instant},
 };
 use tradebot_backtest::{BacktestReplay, TradeQualityMetrics};
@@ -294,6 +295,7 @@ pub fn run_replay_dashboard<S, G, F, O, C>(
         &StoredOptimizedStrategyResult,
     ) -> Result<StoredPaperTradingSession>,
     start_paper_trading_session: impl Fn(i64) -> Result<StoredPaperTradingSession>,
+    run_paper_trading_session: impl Fn(i64) -> Result<Child>,
     stop_paper_trading_session: impl Fn(i64) -> Result<StoredPaperTradingSession>,
 ) -> Result<()>
 where
@@ -346,6 +348,7 @@ where
         load_paper_trading_recent_bars,
         create_paper_trading_session,
         start_paper_trading_session,
+        run_paper_trading_session,
         stop_paper_trading_session,
     );
 
@@ -381,6 +384,7 @@ fn run_loop<B, S, G, F, O, C>(
         &StoredOptimizedStrategyResult,
     ) -> Result<StoredPaperTradingSession>,
     start_paper_trading_session: impl Fn(i64) -> Result<StoredPaperTradingSession>,
+    run_paper_trading_session: impl Fn(i64) -> Result<Child>,
     stop_paper_trading_session: impl Fn(i64) -> Result<StoredPaperTradingSession>,
 ) -> Result<()>
 where
@@ -405,6 +409,8 @@ where
     let mut compare_state = ReplayCompareState::default();
     let mut feed_offset = 0usize;
     let mut last_tick = Instant::now();
+    let mut last_paper_refresh = Instant::now();
+    let mut paper_runtime_process: Option<(i64, Child)> = None;
     run_comparison.refresh_selected_trade_quality(&load_run_trade_quality);
 
     initialize_replay(&mut replay, &mut playback, &mut last_tick)?;
@@ -703,7 +709,54 @@ where
                             }
                             continue;
                         }
+                        PaperTradingAction::RunSelected(session_id) => {
+                            let already_active = paper_runtime_process.as_ref().is_some_and(
+                                |(active_session_id, _)| *active_session_id == session_id,
+                            );
+                            if already_active {
+                                paper_trading.set_status(format!(
+                                    "Paper runtime loop is already active for session {session_id}."
+                                ));
+                                continue;
+                            }
+
+                            if let Some((active_session_id, mut child)) =
+                                paper_runtime_process.take()
+                            {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                paper_trading.set_status(format!(
+                                    "Stopped previous runtime loop for session {active_session_id} before launching session {session_id}."
+                                ));
+                            }
+
+                            match run_paper_trading_session(session_id) {
+                                Ok(child) => {
+                                    let pid = child.id();
+                                    paper_runtime_process = Some((session_id, child));
+                                    paper_trading.mark_runtime_started(session_id, pid);
+                                    paper_trading.set_status(format!(
+                                        "Launched autonomous runtime for session {session_id} in the background (pid {pid}). Press r to force a refresh while it runs."
+                                    ));
+                                }
+                                Err(error) => {
+                                    paper_trading.set_status(format!(
+                                        "Could not launch paper runtime for session {session_id}: {error}"
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
                         PaperTradingAction::StopSelected(session_id) => {
+                            if paper_runtime_process.as_ref().is_some_and(
+                                |(active_session_id, _)| *active_session_id == session_id,
+                            ) {
+                                if let Some((_, mut child)) = paper_runtime_process.take() {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                }
+                                paper_trading.clear_runtime_process();
+                            }
                             match stop_paper_trading_session(session_id) {
                                 Ok(session) => {
                                     paper_trading.refresh(
@@ -879,6 +932,28 @@ where
                     Err(error) => {
                         optimization_form.set_error(format!("Optimization session failed: {error}"))
                     }
+                }
+            }
+
+            if active_tab == ActiveTab::PaperTrading {
+                if let Some((active_session_id, child)) = paper_runtime_process.as_mut() {
+                    if let Some(status) = child.try_wait()? {
+                        paper_trading.clear_runtime_process();
+                        paper_trading.set_status(format!(
+                            "Autonomous runtime for session {} exited with status {}.",
+                            active_session_id, status
+                        ));
+                        paper_runtime_process = None;
+                    }
+                }
+
+                if last_paper_refresh.elapsed() >= Duration::from_secs(2) {
+                    paper_trading.refresh(
+                        &load_paper_trading_sessions,
+                        |session_id| load_paper_trading_session_events(session_id),
+                        |session_id| load_paper_trading_recent_bars(session_id),
+                    );
+                    last_paper_refresh = Instant::now();
                 }
             }
 

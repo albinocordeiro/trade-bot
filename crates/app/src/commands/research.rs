@@ -302,6 +302,7 @@ pub(super) fn run_tui_replay(
             )
         },
         |session_id| paper::start_paper_trading_session_for_tui(repository, config, session_id),
+        |session_id| paper::spawn_paper_runtime_for_tui(config, session_id, 5, 200),
         |session_id| paper::stop_paper_trading_session(repository, session_id),
     )
 }
