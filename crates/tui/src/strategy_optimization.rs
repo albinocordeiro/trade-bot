@@ -637,9 +637,9 @@ impl AppliedReplayFocus {
     }
 }
 
-const MIN_EXIT_REWARD_TO_RISK_RATIO: f64 = 0.75;
-const MAX_EXIT_REWARD_TO_RISK_RATIO: f64 = 5.0;
-const MIN_PROMOTION_STABILITY_SCORE: f64 = 55.0;
+pub(crate) const MIN_EXIT_REWARD_TO_RISK_RATIO: f64 = 0.75;
+pub(crate) const MAX_EXIT_REWARD_TO_RISK_RATIO: f64 = 5.0;
+pub(crate) const MIN_PROMOTION_STABILITY_SCORE: f64 = 55.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OptimizationCandidateStatus {
@@ -671,29 +671,98 @@ impl OptimizationCandidateStatus {
             Self::InvalidExitGeometry => "invalid-exit-geometry",
         }
     }
+
+    fn decision_bucket(self) -> u8 {
+        match self {
+            Self::InvalidExitGeometry => 0,
+            Self::ThinEvidence | Self::FailsHeldOutTest => 1,
+            Self::Unstable => 2,
+            Self::NeedsReview => 3,
+            Self::PromotionReady => 4,
+        }
+    }
+}
+
+pub(crate) fn candidate_exit_ratio(candidate: &OptimizationCandidate) -> Option<f64> {
+    let trade_management = strategy_trade_management(candidate.config);
+
+    if trade_management.stop_loss_points <= f64::EPSILON
+        || trade_management.reward_multiple() <= f64::EPSILON
+    {
+        None
+    } else {
+        Some(trade_management.reward_multiple())
+    }
+}
+
+pub(crate) fn candidate_promotion_ready(candidate: &OptimizationCandidate) -> bool {
+    candidate.validation_trade_floor_met
+        && candidate.validation_stability_score >= MIN_PROMOTION_STABILITY_SCORE
+        && candidate.validation_realized_pnl > 0.0
+        && candidate.validation_closed_trades > 0
+        && candidate.validation_profit_factor > 1.0
+        && candidate.validation_expectancy > 0.0
+        && candidate.test_closed_trades > 0
+        && candidate.test_realized_pnl > 0.0
+        && candidate.test_profit_factor > 1.0
+        && candidate.test_expectancy > 0.0
+        && candidate_exit_ratio(candidate).is_some_and(|ratio| {
+            (MIN_EXIT_REWARD_TO_RISK_RATIO..=MAX_EXIT_REWARD_TO_RISK_RATIO).contains(&ratio)
+        })
+}
+
+pub(crate) fn optimization_candidate_status(
+    candidate: &OptimizationCandidate,
+) -> OptimizationCandidateStatus {
+    if candidate_exit_ratio(candidate).is_none() {
+        OptimizationCandidateStatus::InvalidExitGeometry
+    } else if candidate_promotion_ready(candidate) {
+        OptimizationCandidateStatus::PromotionReady
+    } else if !candidate.validation_trade_floor_met || candidate.test_closed_trades == 0 {
+        OptimizationCandidateStatus::ThinEvidence
+    } else if candidate.validation_stability_score < MIN_PROMOTION_STABILITY_SCORE {
+        OptimizationCandidateStatus::Unstable
+    } else if candidate.test_realized_pnl <= 0.0
+        || candidate.test_profit_factor <= 1.0
+        || candidate.test_expectancy <= 0.0
+    {
+        OptimizationCandidateStatus::FailsHeldOutTest
+    } else {
+        OptimizationCandidateStatus::NeedsReview
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OptimizationArchiveFilter {
     All,
-    Status(OptimizationCandidateStatus),
+    PromotionReady,
+    NeedsReview,
+    ThinEvidence,
+    Unstable,
+    FailsHeldOutTest,
+    InvalidExitGeometry,
 }
 
 impl OptimizationArchiveFilter {
     const ALL: [OptimizationArchiveFilter; 7] = [
         OptimizationArchiveFilter::All,
-        OptimizationArchiveFilter::Status(OptimizationCandidateStatus::PromotionReady),
-        OptimizationArchiveFilter::Status(OptimizationCandidateStatus::NeedsReview),
-        OptimizationArchiveFilter::Status(OptimizationCandidateStatus::ThinEvidence),
-        OptimizationArchiveFilter::Status(OptimizationCandidateStatus::Unstable),
-        OptimizationArchiveFilter::Status(OptimizationCandidateStatus::FailsHeldOutTest),
-        OptimizationArchiveFilter::Status(OptimizationCandidateStatus::InvalidExitGeometry),
+        OptimizationArchiveFilter::PromotionReady,
+        OptimizationArchiveFilter::NeedsReview,
+        OptimizationArchiveFilter::ThinEvidence,
+        OptimizationArchiveFilter::Unstable,
+        OptimizationArchiveFilter::FailsHeldOutTest,
+        OptimizationArchiveFilter::InvalidExitGeometry,
     ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::All => "all statuses",
-            Self::Status(status) => status.label(),
+            Self::PromotionReady => "promotion ready",
+            Self::NeedsReview => "needs review",
+            Self::ThinEvidence => "thin evidence",
+            Self::Unstable => "unstable",
+            Self::FailsHeldOutTest => "fails held-out test",
+            Self::InvalidExitGeometry => "invalid exit geometry",
         }
     }
 
@@ -703,9 +772,21 @@ impl OptimizationArchiveFilter {
     }
 
     fn matches(self, candidate: &OptimizationCandidate) -> bool {
+        match self.status() {
+            Some(status) => optimization_candidate_status(candidate) == status,
+            None => true,
+        }
+    }
+
+    fn status(self) -> Option<OptimizationCandidateStatus> {
         match self {
-            Self::All => true,
-            Self::Status(status) => candidate_status(candidate) == status,
+            Self::All => None,
+            Self::PromotionReady => Some(OptimizationCandidateStatus::PromotionReady),
+            Self::NeedsReview => Some(OptimizationCandidateStatus::NeedsReview),
+            Self::ThinEvidence => Some(OptimizationCandidateStatus::ThinEvidence),
+            Self::Unstable => Some(OptimizationCandidateStatus::Unstable),
+            Self::FailsHeldOutTest => Some(OptimizationCandidateStatus::FailsHeldOutTest),
+            Self::InvalidExitGeometry => Some(OptimizationCandidateStatus::InvalidExitGeometry),
         }
     }
 }
@@ -1053,6 +1134,7 @@ pub(crate) struct StrategyOptimizationState {
     applied_replay_focus: AppliedReplayFocus,
     archive_filter: OptimizationArchiveFilter,
     archive_sort: OptimizationArchiveSort,
+    archive_filter: OptimizationArchiveFilter,
     selected_archive_index: usize,
     session_scroll_offset: usize,
     archive_scroll_offset: usize,
@@ -1139,6 +1221,7 @@ impl StrategyOptimizationState {
             applied_replay_focus: AppliedReplayFocus::Test,
             archive_filter: OptimizationArchiveFilter::All,
             archive_sort: OptimizationArchiveSort::DecisionPriority,
+            archive_filter: OptimizationArchiveFilter::All,
             selected_archive_index: 0,
             session_scroll_offset: 0,
             archive_scroll_offset: 0,
@@ -1207,7 +1290,11 @@ impl StrategyOptimizationState {
     }
 
     pub(crate) fn sorted_candidates(&self) -> Vec<&OptimizationCandidate> {
-        let mut candidates = self.optimized_candidates().iter().collect::<Vec<_>>();
+        let mut candidates = self
+            .optimized_candidates()
+            .iter()
+            .filter(|candidate| self.archive_filter.matches(candidate))
+            .collect::<Vec<_>>();
         candidates.sort_by(|left, right| self.compare_candidates(left, right));
         candidates.retain(|candidate| self.archive_filter.matches(candidate));
         candidates
@@ -1338,7 +1425,7 @@ impl StrategyOptimizationState {
         self.optimizer_session = Some(snapshot);
         self.reset_panel_scroll();
         self.set_selected_archive_index(
-            self.selected_archive_index.min(self.optimized_candidates().len().saturating_sub(1)),
+            self.selected_archive_index.min(self.visible_archive_candidate_count().saturating_sub(1)),
         );
     }
 
@@ -1443,7 +1530,14 @@ impl StrategyOptimizationState {
                 OptimizationAction::Redraw
             }
             KeyCode::Char('f') => {
-                self.cycle_archive_filter();
+                self.archive_filter = self.archive_filter.next();
+                let visible = self.visible_archive_candidate_count();
+                let total = self.optimized_candidates().len();
+                self.set_selected_archive_index(0);
+                self.status_message = Some(format!(
+                    "Archive filter changed to {} (showing {visible}/{total}).",
+                    self.archive_filter.label()
+                ));
                 OptimizationAction::Redraw
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -1683,8 +1777,15 @@ impl StrategyOptimizationState {
         self.incumbent_scroll_offset = 0;
     }
 
+    fn visible_archive_candidate_count(&self) -> usize {
+        self.optimized_candidates()
+            .iter()
+            .filter(|candidate| self.archive_filter.matches(candidate))
+            .count()
+    }
+
     fn set_selected_archive_index(&mut self, index: usize) {
-        let max_index = self.sorted_candidates().len().saturating_sub(1);
+        let max_index = self.visible_archive_candidate_count().saturating_sub(1);
         self.selected_archive_index = index.min(max_index);
         self.archive_scroll_offset = self.selected_archive_index.saturating_mul(5);
     }
@@ -1783,15 +1884,9 @@ impl StrategyOptimizationState {
     }
 
     fn decision_priority_tuple(&self, candidate: &OptimizationCandidate) -> (u8, usize, bool, i64) {
-        let promotion_ready = candidate_promotion_ready(candidate);
-        let bucket = match candidate_status(candidate) {
-            OptimizationCandidateStatus::InvalidExitGeometry => 0,
-            OptimizationCandidateStatus::ThinEvidence => 1,
-            OptimizationCandidateStatus::FailsHeldOutTest => 1,
-            OptimizationCandidateStatus::Unstable => 2,
-            OptimizationCandidateStatus::NeedsReview => 3,
-            OptimizationCandidateStatus::PromotionReady => 4,
-        };
+        let status = optimization_candidate_status(candidate);
+        let promotion_ready = status == OptimizationCandidateStatus::PromotionReady;
+        let bucket = status.decision_bucket();
 
         (
             bucket,
