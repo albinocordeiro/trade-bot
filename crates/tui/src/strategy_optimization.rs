@@ -612,6 +612,84 @@ pub trait ReplayOptimizer {
     fn step(&mut self) -> anyhow::Result<Option<OptimizationSessionSnapshot>>;
 }
 
+pub(crate) const MIN_EXIT_REWARD_TO_RISK_RATIO: f64 = 0.75;
+pub(crate) const MAX_EXIT_REWARD_TO_RISK_RATIO: f64 = 5.0;
+pub(crate) const MIN_PROMOTION_STABILITY_SCORE: f64 = 55.0;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OptimizationCandidateStatus {
+    InvalidExitGeometry,
+    PromotionReady,
+    ThinEvidence,
+    Unstable,
+    FailsHeldOutTest,
+    NeedsReview,
+}
+
+impl OptimizationCandidateStatus {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::InvalidExitGeometry => "invalid-exit-geometry",
+            Self::PromotionReady => "promotion-ready",
+            Self::ThinEvidence => "thin-evidence",
+            Self::Unstable => "unstable",
+            Self::FailsHeldOutTest => "fails-held-out-test",
+            Self::NeedsReview => "needs-review",
+        }
+    }
+}
+
+pub(crate) fn candidate_exit_ratio(candidate: &OptimizationCandidate) -> Option<f64> {
+    let trade_management = strategy_trade_management(candidate.config);
+
+    if trade_management.stop_loss_points <= f64::EPSILON
+        || trade_management.reward_multiple() <= f64::EPSILON
+    {
+        None
+    } else {
+        Some(trade_management.reward_multiple())
+    }
+}
+
+pub(crate) fn candidate_promotion_ready(candidate: &OptimizationCandidate) -> bool {
+    candidate.validation_trade_floor_met
+        && candidate.validation_stability_score >= MIN_PROMOTION_STABILITY_SCORE
+        && candidate.validation_realized_pnl > 0.0
+        && candidate.validation_closed_trades > 0
+        && candidate.validation_profit_factor > 1.0
+        && candidate.validation_expectancy > 0.0
+        && candidate.test_closed_trades > 0
+        && candidate.test_realized_pnl > 0.0
+        && candidate.test_profit_factor > 1.0
+        && candidate.test_expectancy > 0.0
+        && candidate_exit_ratio(candidate).is_some_and(|ratio| {
+            (MIN_EXIT_REWARD_TO_RISK_RATIO..=MAX_EXIT_REWARD_TO_RISK_RATIO).contains(&ratio)
+        })
+}
+
+pub(crate) fn candidate_status(candidate: &OptimizationCandidate) -> OptimizationCandidateStatus {
+    if candidate_exit_ratio(candidate).is_none() {
+        OptimizationCandidateStatus::InvalidExitGeometry
+    } else if candidate_promotion_ready(candidate) {
+        OptimizationCandidateStatus::PromotionReady
+    } else if !candidate.validation_trade_floor_met || candidate.test_closed_trades == 0 {
+        OptimizationCandidateStatus::ThinEvidence
+    } else if candidate.validation_stability_score < MIN_PROMOTION_STABILITY_SCORE {
+        OptimizationCandidateStatus::Unstable
+    } else if candidate.test_realized_pnl <= 0.0
+        || candidate.test_profit_factor <= 1.0
+        || candidate.test_expectancy <= 0.0
+    {
+        OptimizationCandidateStatus::FailsHeldOutTest
+    } else {
+        OptimizationCandidateStatus::NeedsReview
+    }
+}
+
+pub(crate) fn candidate_status_label(candidate: &OptimizationCandidate) -> &'static str {
+    candidate_status(candidate).label()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AppliedReplayFocus {
     Test,
@@ -822,6 +900,68 @@ impl OptimizationArchiveSort {
     fn next(self) -> Self {
         let index = Self::ALL.iter().position(|candidate| *candidate == self).unwrap_or(0);
         Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OptimizationArchiveFilter {
+    All,
+    PromotionReady,
+    NeedsReview,
+    ThinEvidence,
+    Unstable,
+    FailsHeldOutTest,
+    InvalidExitGeometry,
+}
+
+impl OptimizationArchiveFilter {
+    const ALL: [OptimizationArchiveFilter; 7] = [
+        OptimizationArchiveFilter::All,
+        OptimizationArchiveFilter::PromotionReady,
+        OptimizationArchiveFilter::NeedsReview,
+        OptimizationArchiveFilter::ThinEvidence,
+        OptimizationArchiveFilter::Unstable,
+        OptimizationArchiveFilter::FailsHeldOutTest,
+        OptimizationArchiveFilter::InvalidExitGeometry,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "all status buckets",
+            Self::PromotionReady => "promotion-ready",
+            Self::NeedsReview => "needs-review",
+            Self::ThinEvidence => "thin-evidence",
+            Self::Unstable => "unstable",
+            Self::FailsHeldOutTest => "fails-held-out-test",
+            Self::InvalidExitGeometry => "invalid-exit-geometry",
+        }
+    }
+
+    fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|candidate| *candidate == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    fn includes(self, candidate: &OptimizationCandidate) -> bool {
+        match self {
+            Self::All => true,
+            Self::PromotionReady => {
+                candidate_status(candidate) == OptimizationCandidateStatus::PromotionReady
+            }
+            Self::NeedsReview => {
+                candidate_status(candidate) == OptimizationCandidateStatus::NeedsReview
+            }
+            Self::ThinEvidence => {
+                candidate_status(candidate) == OptimizationCandidateStatus::ThinEvidence
+            }
+            Self::Unstable => candidate_status(candidate) == OptimizationCandidateStatus::Unstable,
+            Self::FailsHeldOutTest => {
+                candidate_status(candidate) == OptimizationCandidateStatus::FailsHeldOutTest
+            }
+            Self::InvalidExitGeometry => {
+                candidate_status(candidate) == OptimizationCandidateStatus::InvalidExitGeometry
+            }
+        }
     }
 }
 
