@@ -8,10 +8,10 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     prelude::Stylize,
     style::{Color, Style},
-    text::{Line, Text},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Widget, Wrap},
 };
-use tradebot_domain::{Bar, Timeframe};
+use tradebot_domain::{Bar, PaperTradingSessionStatus, Timeframe};
 use tradebot_storage::StoredPaperTradingSession;
 use tradebot_storage::StoredPaperTradingSessionEvent;
 
@@ -26,7 +26,7 @@ pub(crate) fn draw_paper_trading_body(
         .split(area);
     let detail_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(10), Constraint::Min(12), Constraint::Min(8)])
+        .constraints([Constraint::Length(12), Constraint::Min(10), Constraint::Min(8)])
         .split(chunks[1]);
 
     let list_lines = if paper_trading.sessions().is_empty() {
@@ -45,30 +45,12 @@ pub(crate) fn draw_paper_trading_body(
                 .iter()
                 .enumerate()
                 .flat_map(|(index, session)| {
-                    let selected = index == paper_trading.selected_index();
-                    let prefix = if selected { "> " } else { "  " };
-                    let style = if selected {
-                        Style::default().fg(Color::Yellow).bold()
-                    } else {
-                        Style::default()
-                    };
-
                     vec![
-                        Line::from(format!(
-                            "{prefix}#{} {} [{}]",
-                            session.id,
-                            session.strategy_name.replace('_', " "),
-                            session.status
-                        ))
-                        .style(style),
-                        Line::from(format!(
-                            "    provider {} | env {} | {} {} | source {}",
-                            session.provider,
-                            session.environment,
-                            session.root,
-                            session.timeframe,
-                            session.market_data_source
-                        )),
+                        paper_session_list_title_line(
+                            session,
+                            index == paper_trading.selected_index(),
+                        ),
+                        paper_session_list_context_line(session),
                         Line::from(""),
                     ]
                 })
@@ -133,95 +115,146 @@ fn paper_trading_detail_lines(
     active_runtime_session_id: Option<i64>,
     active_runtime_pid: Option<u32>,
 ) -> Vec<Line<'static>> {
+    let feed_freshness = feed_freshness_label(recent_bars, last_refresh_at);
+    let latest_error = latest_error_summary(session, session_events);
     let mut lines = vec![
+        paper_session_badge_line(
+            session,
+            account_snapshot,
+            &feed_freshness,
+            active_runtime_session_id,
+            active_runtime_pid,
+        ),
         Line::from(format!(
-            "{} | {} | {} {}",
-            session.status, session.provider, session.environment, session.market_data_source
-        ))
-        .style(Style::default().fg(Color::Yellow).bold()),
-        Line::from(format!(
-            "Strategy: {} ({})",
+            "Strategy: {} | {} {} | source {}",
             session.strategy_name.replace('_', " "),
-            session.strategy_signature
+            session.root,
+            session.timeframe,
+            session.market_data_source
         )),
-        Line::from(format!("Root/timeframe: {} {}", session.root, session.timeframe)),
         Line::from(format!(
-            "Selected window: {} to {}",
+            "Selected window: {} → {}",
             session.selected_test_start_at, session.selected_test_end_at
         )),
-        Line::from(format!("Created: {}", session.created_at)),
-        Line::from(format!("Updated: {}", session.updated_at)),
-        Line::from(
-            "Workflow: create from Leaderboard -> press s to start -> press a to launch the runtime loop -> inspect bars/events here.",
-        )
-        .style(Style::default().fg(Color::Cyan)),
-        Line::from(
-            "Runtime today: autonomous `paper run` still stays in the CLI, but this tab now surfaces the latest bars and event trail.",
-        ),
-    ];
-
-    if let Some(started_at) = &session.started_at {
-        lines.push(Line::from(format!("Started: {started_at}")));
-    }
-    if let Some(stopped_at) = &session.stopped_at {
-        lines.push(Line::from(format!("Stopped: {stopped_at}")));
-    }
-    if let Some(latest_error) = &session.latest_error {
-        lines.push(
-            Line::from(format!("Latest error: {latest_error}"))
-                .style(Style::default().fg(Color::LightRed)),
-        );
-    }
-    lines.push(Line::from(format!(
-        "Latest processed bar: {}",
-        latest_processed_bar_label(recent_bars)
-    )));
-    lines.push(Line::from(format!("Latest signal: {}", latest_signal_label(session_events))));
-    lines.push(Line::from(format!(
-        "Latest routed orders: {}",
-        latest_routed_orders_label(session_events)
-    )));
-    lines.push(Line::from(format!(
-        "Active broker position: {}",
-        active_position_label(account_snapshot)
-    )));
-    lines.push(Line::from(format!("Last refresh: {}", last_refresh_label(last_refresh_at))));
-    lines.push(
         Line::from(format!(
-            "Feed freshness: {}",
-            feed_freshness_label(recent_bars, last_refresh_at)
+            "Account: {} | net liq {} | cash {} | position {}",
+            account_id_label(account_snapshot),
+            account_value_label(account_snapshot.and_then(|snapshot| snapshot.net_liquidation_value)),
+            account_value_label(account_snapshot.and_then(|snapshot| snapshot.cash_balance)),
+            active_position_label(account_snapshot)
+        )),
+        Line::from(format!(
+            "Telemetry: last bar {} | refresh {} | {}",
+            latest_processed_bar_label(recent_bars),
+            last_refresh_label(last_refresh_at),
+            feed_freshness
         ))
         .style(feed_freshness_style(recent_bars, last_refresh_at)),
+        Line::from(format!(
+            "Signal/orders: {} | routed {} | {}",
+            latest_signal_label(session_events),
+            latest_routed_orders_label(session_events),
+            latest_order_status_label(session_events)
+        )),
+        Line::from(format!(
+            "Runtime note: {}",
+            latest_runtime_note_label(session_events)
+        )),
+        Line::from(format!(
+            "Lifecycle: created {} | updated {}{}{}",
+            session.created_at,
+            session.updated_at,
+            session
+                .started_at
+                .as_ref()
+                .map(|started_at| format!(" | started {started_at}"))
+                .unwrap_or_default(),
+            session
+                .stopped_at
+                .as_ref()
+                .map(|stopped_at| format!(" | stopped {stopped_at}"))
+                .unwrap_or_default()
+        )),
+    ];
+
+    if latest_error != "none" {
+        lines.push(
+            Line::from(format!("Latest error: {latest_error}"))
+                .style(Style::default().fg(Color::LightRed).bold()),
+        );
+    }
+    lines.push(
+        Line::from(format!(
+            "Next step: {}",
+            operator_next_step_label(session, status_message, active_runtime_session_id)
+        ))
+        .style(Style::default().fg(Color::Cyan)),
     );
-    lines.push(Line::from(format!(
-        "Latest order status: {}",
-        latest_order_status_label(session_events)
-    )));
-    lines.push(Line::from(format!(
-        "Latest error summary: {}",
-        latest_error_summary(session, session_events)
-    )));
-    if let Some(status_message) = status_message {
-        lines.push(
-            Line::from(format!("Operator status: {status_message}"))
-                .style(Style::default().fg(Color::Yellow).bold()),
-        );
-    }
-    if active_runtime_session_id == Some(session.id) {
-        lines.push(
-            Line::from(format!(
-                "Runtime loop: active in this TUI process{}",
-                active_runtime_pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
-            ))
-            .style(Style::default().fg(Color::Green).bold()),
-        );
-    } else {
-        lines.push(Line::from(
-            "Runtime loop: not active in this TUI yet. Press a to launch it here.",
-        ));
-    }
 
     lines
+}
+
+fn paper_session_list_title_line(
+    session: &StoredPaperTradingSession,
+    selected: bool,
+) -> Line<'static> {
+    let prefix = if selected { "› " } else { "  " };
+    let strategy_style = if selected {
+        Style::default().fg(Color::Yellow).bold()
+    } else {
+        Style::default().bold()
+    };
+
+    Line::from(vec![
+        Span::raw(prefix),
+        session_status_badge(session.status),
+        Span::raw(" "),
+        Span::styled(
+            format!("#{} {}", session.id, session.strategy_name.replace('_', " ")),
+            strategy_style,
+        ),
+    ])
+}
+
+fn paper_session_list_context_line(session: &StoredPaperTradingSession) -> Line<'static> {
+    Line::from(format!(
+        "    {} • {} {} • source {}",
+        session.provider, session.environment, session.root, session.market_data_source
+    ))
+}
+
+fn paper_session_badge_line(
+    session: &StoredPaperTradingSession,
+    account_snapshot: Option<&PaperTradingAccountSummary>,
+    feed_freshness: &str,
+    active_runtime_session_id: Option<i64>,
+    active_runtime_pid: Option<u32>,
+) -> Line<'static> {
+    let mut badges = vec![
+        session_status_badge(session.status),
+        badge(
+            format!(" {} {} ", session.provider, session.environment),
+            Style::default().fg(Color::White).bg(Color::Blue).bold(),
+        ),
+        feed_badge(feed_freshness),
+        account_connection_badge(account_snapshot),
+    ];
+
+    badges.push(Span::raw(" "));
+    badges.push(runtime_badge(
+        session.id,
+        active_runtime_session_id,
+        active_runtime_pid,
+    ));
+
+    let mut spans = Vec::with_capacity(badges.len() * 2);
+    for (index, badge) in badges.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(badge);
+    }
+    Line::from(spans)
 }
 
 fn paper_trading_event_lines(paper_trading: &PaperTradingState) -> Vec<Line<'static>> {
@@ -365,6 +398,13 @@ fn latest_order_status_label(session_events: &[StoredPaperTradingSessionEvent]) 
         .unwrap_or_else(|| "no recent routed order".to_string())
 }
 
+fn latest_runtime_note_label(session_events: &[StoredPaperTradingSessionEvent]) -> String {
+    session_events
+        .iter()
+        .find_map(|event| parse_runtime_note(&event.message))
+        .unwrap_or_else(|| "no recent runtime note".to_string())
+}
+
 fn latest_error_summary(
     session: &StoredPaperTradingSession,
     session_events: &[StoredPaperTradingSessionEvent],
@@ -429,6 +469,155 @@ fn active_position_label(account_snapshot: Option<&PaperTradingAccountSummary>) 
     snapshot.position_label.clone()
 }
 
+fn account_id_label(account_snapshot: Option<&PaperTradingAccountSummary>) -> String {
+    let Some(snapshot) = account_snapshot else {
+        return "snapshot unavailable".to_string();
+    };
+    snapshot
+        .account_id
+        .clone()
+        .map(|account_id| {
+            if snapshot.connected {
+                format!("connected {account_id}")
+            } else {
+                format!("disconnected {account_id}")
+            }
+        })
+        .unwrap_or_else(|| {
+            if snapshot.connected {
+                "connected account unknown".to_string()
+            } else {
+                "disconnected account unknown".to_string()
+            }
+        })
+}
+
+fn account_value_label(value: Option<f64>) -> String {
+    value.map(|value| format!("{value:.2}")).unwrap_or_else(|| "n/a".to_string())
+}
+
+fn operator_next_step_label(
+    session: &StoredPaperTradingSession,
+    status_message: Option<&str>,
+    active_runtime_session_id: Option<i64>,
+) -> String {
+    if let Some(status_message) = status_message {
+        return status_message.to_string();
+    }
+
+    match session.status {
+        PaperTradingSessionStatus::PendingConfiguration => {
+            "choose a provider before starting live execution.".to_string()
+        }
+        PaperTradingSessionStatus::Configured => {
+            "press s to snapshot/start, then a to launch the CLI polling loop.".to_string()
+        }
+        PaperTradingSessionStatus::Running if active_runtime_session_id == Some(session.id) => {
+            "runtime is active in this tab; press r to keep telemetry fresh.".to_string()
+        }
+        PaperTradingSessionStatus::Running => {
+            "use `paper run --session-id <id>` or press a to launch the CLI polling loop."
+                .to_string()
+        }
+        PaperTradingSessionStatus::Stopped => {
+            "inspect recent bars/events, then press s to restart when the account is ready."
+                .to_string()
+        }
+        PaperTradingSessionStatus::Failed => {
+            "inspect the latest error and event trail before retrying the session.".to_string()
+        }
+    }
+}
+
+fn session_status_badge(status: PaperTradingSessionStatus) -> Span<'static> {
+    let style = match status {
+        PaperTradingSessionStatus::PendingConfiguration => {
+            Style::default().fg(Color::Black).bg(Color::LightBlue).bold()
+        }
+        PaperTradingSessionStatus::Configured => {
+            Style::default().fg(Color::White).bg(Color::Blue).bold()
+        }
+        PaperTradingSessionStatus::Running => {
+            Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+        }
+        PaperTradingSessionStatus::Stopped => {
+            Style::default().fg(Color::Black).bg(Color::Yellow).bold()
+        }
+        PaperTradingSessionStatus::Failed => {
+            Style::default().fg(Color::White).bg(Color::Red).bold()
+        }
+    };
+    badge(
+        format!(" {} ", status.as_str().replace('_', " ").to_uppercase()),
+        style,
+    )
+}
+
+fn feed_badge(feed_freshness: &str) -> Span<'static> {
+    badge(
+        format!(" FEED {} ", feed_freshness.to_uppercase()),
+        feed_freshness_style(&[], None)
+            .fg(match feed_freshness {
+                value if value.starts_with("healthy") => Color::Black,
+                value if value.starts_with("slow") || value.starts_with("waiting") => Color::Black,
+                _ => Color::White,
+            })
+            .bg(match feed_freshness {
+                value if value.starts_with("healthy") => Color::LightGreen,
+                value if value.starts_with("slow") || value.starts_with("waiting") => {
+                    Color::Yellow
+                }
+                _ => Color::Red,
+            })
+            .bold(),
+    )
+}
+
+fn account_connection_badge(account_snapshot: Option<&PaperTradingAccountSummary>) -> Span<'static> {
+    let (label, style) = match account_snapshot {
+        Some(snapshot) if snapshot.connected => (
+            " ACCOUNT CONNECTED ".to_string(),
+            Style::default().fg(Color::Black).bg(Color::LightGreen).bold(),
+        ),
+        Some(_) => (
+            " ACCOUNT DISCONNECTED ".to_string(),
+            Style::default().fg(Color::White).bg(Color::Red).bold(),
+        ),
+        None => (
+            " ACCOUNT SNAPSHOT N/A ".to_string(),
+            Style::default().fg(Color::Black).bg(Color::Gray).bold(),
+        ),
+    };
+    badge(label, style)
+}
+
+fn runtime_badge(
+    session_id: i64,
+    active_runtime_session_id: Option<i64>,
+    active_runtime_pid: Option<u32>,
+) -> Span<'static> {
+    if active_runtime_session_id == Some(session_id) {
+        return badge(
+            format!(
+                " RUNTIME ACTIVE{} ",
+                active_runtime_pid
+                    .map(|pid| format!(" PID {pid}"))
+                    .unwrap_or_default()
+            ),
+            Style::default().fg(Color::Black).bg(Color::LightGreen).bold(),
+        );
+    }
+
+    badge(
+        " RUNTIME IDLE ".to_string(),
+        Style::default().fg(Color::White).bg(Color::DarkGray).bold(),
+    )
+}
+
+fn badge(label: impl Into<String>, style: Style) -> Span<'static> {
+    Span::styled(label.into(), style)
+}
+
 fn parse_routed_orders_from_event(message: &str) -> Option<usize> {
     let marker = "routed_orders=";
     let start = message.find(marker)? + marker.len();
@@ -475,16 +664,41 @@ fn parse_latest_order_status(message: &str) -> Option<String> {
     Some(format!("{status} (order_id={order_id})"))
 }
 
+fn parse_runtime_note(message: &str) -> Option<String> {
+    let marker = "notes=";
+    let start = message.find(marker)? + marker.len();
+    let notes = message[start..].trim();
+    if notes.is_empty() {
+        return None;
+    }
+
+    Some(truncate_label(notes, 120))
+}
+
+fn truncate_label(value: &str, max_len: usize) -> String {
+    if value.len() <= max_len {
+        return value.to_string();
+    }
+
+    format!("{}…", value[..max_len.saturating_sub(1)].trim_end())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         feed_freshness_label, latest_order_status_label, latest_processed_bar_label,
-        latest_routed_orders_label, latest_signal_label, paper_chart_bars,
-        paper_chart_interval_minutes, recent_bar_lines,
+        latest_routed_orders_label, latest_runtime_note_label, latest_signal_label,
+        operator_next_step_label, paper_chart_bars, paper_chart_interval_minutes,
+        paper_trading_detail_lines, recent_bar_lines,
     };
     use chrono::{TimeZone, Utc};
-    use tradebot_domain::{Bar, ContractRoot, InstrumentId, PaperTradingEventLevel, Timeframe};
-    use tradebot_storage::StoredPaperTradingSessionEvent;
+    use tradebot_domain::{
+        Bar, ContractRoot, InstrumentId, PaperTradingEventLevel, PaperTradingProvider,
+        PaperTradingSessionStatus, Timeframe, TradingEnvironment,
+    };
+    use tradebot_storage::{StoredPaperTradingSession, StoredPaperTradingSessionEvent};
+
+    use crate::paper_trading_tab::PaperTradingAccountSummary;
 
     fn bar(timeframe: Timeframe, minute: u32) -> Bar {
         Bar {
@@ -533,6 +747,7 @@ mod tests {
 
         assert_eq!(latest_routed_orders_label(&events), "2");
         assert!(latest_signal_label(&events).contains("LONG"));
+        assert!(latest_runtime_note_label(&events).contains("signal LONG"));
         assert!(latest_processed_bar_label(&bars).contains("2026-04-04 14:02:00"));
         assert_eq!(latest_order_status_label(&events), "filled (order_id=abc123)");
     }
@@ -557,5 +772,83 @@ mod tests {
             feed_freshness_label(&[], Some(now - chrono::Duration::seconds(20)))
                 .starts_with("stale")
         );
+    }
+
+    #[test]
+    fn detail_lines_surface_runtime_and_account_telemetry() {
+        let session = session(PaperTradingSessionStatus::Running);
+        let events = vec![StoredPaperTradingSessionEvent {
+            session_id: 1,
+            recorded_at: "2026-04-04T14:02:00Z".to_string(),
+            level: PaperTradingEventLevel::Info,
+            message: "Processed 1 closed 1m bars; routed_orders=1; notes=2026-04-04T14:01:00+00:00 signal LONG allowed=true notes=none | signal transition: BUY MNQM26 x1 status=filled order_id=abc123".to_string(),
+        }];
+        let snapshot = PaperTradingAccountSummary {
+            connected: true,
+            account_id: Some("DU123456".to_string()),
+            cash_balance: Some(1000.0),
+            net_liquidation_value: Some(1010.0),
+            position_label: "MNQM26 Long x1".to_string(),
+        };
+        let lines = paper_trading_detail_lines(
+            &session,
+            None,
+            Some(&snapshot),
+            &events,
+            &[bar(Timeframe::OneMinute, 1), bar(Timeframe::OneMinute, 2)],
+            Some(Utc::now()),
+            Some(1),
+            Some(4321),
+        );
+        let rendered =
+            lines.into_iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+
+        assert!(rendered.contains("Account: connected DU123456"));
+        assert!(rendered.contains("net liq 1010.00"));
+        assert!(rendered.contains("position MNQM26 Long x1"));
+        assert!(rendered.contains("Runtime note:"));
+        assert!(rendered.contains("runtime is active in this tab"));
+    }
+
+    #[test]
+    fn operator_guidance_tracks_session_status() {
+        assert!(
+            operator_next_step_label(&session(PaperTradingSessionStatus::Configured), None, None)
+                .contains("press s to snapshot/start")
+        );
+        assert!(
+            operator_next_step_label(
+                &session(PaperTradingSessionStatus::Failed),
+                None,
+                None
+            )
+            .contains("latest error")
+        );
+    }
+
+    fn session(status: PaperTradingSessionStatus) -> StoredPaperTradingSession {
+        StoredPaperTradingSession {
+            id: 1,
+            created_at: "2026-04-04T13:55:00Z".to_string(),
+            updated_at: "2026-04-04T14:02:00Z".to_string(),
+            status,
+            provider: PaperTradingProvider::Ibkr,
+            environment: TradingEnvironment::Paper,
+            market_data_source: "databento".to_string(),
+            strategy_name: "moving_average_crossover".to_string(),
+            strategy_signature: "sig-123".to_string(),
+            strategy_config_json: "{}".to_string(),
+            simulation_settings_json: "{}".to_string(),
+            optimization_mode: "execution-aware".to_string(),
+            optimization_objective: "validation pnl".to_string(),
+            root: "MNQ".to_string(),
+            timeframe: "1m".to_string(),
+            selected_recorded_at: "2026-04-04T13:54:00Z".to_string(),
+            selected_test_start_at: "2026-04-04T13:00:00Z".to_string(),
+            selected_test_end_at: "2026-04-04T14:00:00Z".to_string(),
+            started_at: Some("2026-04-04T14:00:00Z".to_string()),
+            stopped_at: None,
+            latest_error: None,
+        }
     }
 }
