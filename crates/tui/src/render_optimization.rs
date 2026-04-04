@@ -194,7 +194,7 @@ fn ranked_candidate_lines(
     let (summary, secondary, tertiary, quaternary) = match optimization_mode {
         OptimizationMode::StrategyOnly => (
             format!(
-                "{prefix}[{status}] validation rank #{rank} | validation score {validation:.2} | validation objective {validation_objective:.2} | training objective {training_objective:.2}",
+                "{prefix}[{status}] archive row #{rank} | validation score {validation:.2} | validation objective {validation_objective:.2} | training objective {training_objective:.2}",
                 status = status,
                 rank = index + 1,
                 validation = candidate.validation_score,
@@ -218,7 +218,7 @@ fn ranked_candidate_lines(
         ),
         OptimizationMode::ExecutionAware => (
             format!(
-                "{prefix}[{status}] validation rank #{rank} | validation score {validation:.2} | validation objective {validation_objective:.2} | training objective {training_objective:.2}",
+                "{prefix}[{status}] archive row #{rank} | validation score {validation:.2} | validation objective {validation_objective:.2} | training objective {training_objective:.2}",
                 status = status,
                 rank = index + 1,
                 validation = candidate.validation_score,
@@ -487,15 +487,12 @@ fn selected_candidate_detail_lines(
         )
         .style(Style::default().fg(Color::Cyan)),
         Line::from(
-            "Archive row is this candidate's position inside the currently visible filtered/sorted archive. Training rank is shown separately to help spot overfitting.",
+            "Archive row is this candidate's position inside the current visible archive after the active sort/filter. Training rank is shown separately to help spot overfitting.",
         ),
         Line::from("Abbreviations: PnL = profit and loss, PF = profit factor, EXP = expectancy (average net PnL per trade)."),
         Line::from(""),
         Line::from(format!("Scope: {} | Objective: {objective_label}", optimization_mode.label()))
             .style(Style::default().fg(Color::Yellow).bold()),
-        Line::from(format!(
-            "Archive filter: {archive_filter_label} | visible {visible_candidate_count}/{total_candidate_count} | sort {archive_sort_label}"
-        )),
         Line::from(format!(
             "Archive row #{} | training rank #{}",
             selected_candidate_index + 1,
@@ -777,7 +774,9 @@ fn validation_first_candidate_intro_lines(
     total_candidate_count: usize,
 ) -> Vec<Line<'static>> {
     vec![
-        Line::from("These candidates are ranked on validation data, not training data.")
+        Line::from(
+            "These candidates are sourced from validation-first optimizer survivors, but the visible order follows the current archive sort.",
+        )
             .style(Style::default().fg(Color::Cyan)),
         Line::from(format!(
             "Archive filter: {archive_filter_label} (press f to cycle) | sort: {archive_sort_label} (press o to cycle)."
@@ -789,7 +788,7 @@ fn validation_first_candidate_intro_lines(
             "Focus Archive with ] and use j/k to move the highlighted candidate before pressing Enter to replay it.",
         ),
         Line::from(
-            "Left-list order follows the current filter and sort. Training rank is shown only as context so overfit winners remain obvious.",
+            "Archive row numbers reflect the current visible order. Training rank is shown only as context.",
         ),
         Line::from(format!(
             "The three headline numbers are: validation score | validation objective | training objective. Objective = {}.",
@@ -1063,7 +1062,8 @@ fn validation_guardrail_lines(candidate: &OptimizationCandidate) -> Vec<Line<'st
 #[cfg(test)]
 mod tests {
     use super::{
-        archive_status_summary_line, candidate_status_label, next_action_copy, sparkline_points,
+        candidate_status_label, next_action_copy, ranked_candidate_lines,
+        selected_candidate_detail_lines, sparkline_points, validation_first_candidate_intro_lines,
         validation_ranking_rule,
     };
     use crate::{
@@ -1135,6 +1135,43 @@ mod tests {
         let mut unstable = sample_candidate();
         unstable.validation_stability_score = 10.0;
         assert!(next_action_copy(&unstable).contains("stability"));
+    }
+
+    #[test]
+    fn archive_copy_tracks_visible_order_instead_of_validation_rank_wording() {
+        let summary =
+            ranked_candidate_lines(1, &sample_candidate(), true, OptimizationMode::ExecutionAware);
+        assert!(summary[0].to_string().contains("archive row #2"));
+        assert!(!summary[0].to_string().contains("validation rank"));
+
+        let details = selected_candidate_detail_lines(
+            "Validation score",
+            OptimizationMode::ExecutionAware,
+            "train",
+            "validate",
+            "test",
+            1,
+            Some(&sample_candidate()),
+        );
+        assert!(
+            details
+                .iter()
+                .any(|line| line.to_string().contains("Archive row #2 | training rank #1"))
+        );
+        assert!(details.iter().any(|line| line.to_string().contains("current visible archive")));
+    }
+
+    #[test]
+    fn archive_intro_copy_mentions_visible_sort_order() {
+        let intro = validation_first_candidate_intro_lines(
+            OptimizationMode::ExecutionAware,
+            "Validation score",
+            "Decision priority",
+        );
+        assert!(intro[0].to_string().contains("visible order follows the current archive sort"));
+        assert!(
+            intro[3].to_string().contains("Archive row numbers reflect the current visible order")
+        );
     }
 
     fn sample_candidate() -> OptimizationCandidate {
