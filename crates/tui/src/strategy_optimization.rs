@@ -637,9 +637,9 @@ impl AppliedReplayFocus {
     }
 }
 
-const MIN_EXIT_REWARD_TO_RISK_RATIO: f64 = 0.75;
-const MAX_EXIT_REWARD_TO_RISK_RATIO: f64 = 5.0;
-const MIN_PROMOTION_STABILITY_SCORE: f64 = 55.0;
+pub(crate) const MIN_EXIT_REWARD_TO_RISK_RATIO: f64 = 0.75;
+pub(crate) const MAX_EXIT_REWARD_TO_RISK_RATIO: f64 = 5.0;
+pub(crate) const MIN_PROMOTION_STABILITY_SCORE: f64 = 55.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OptimizationCandidateStatus {
@@ -1213,8 +1213,12 @@ impl StrategyOptimizationState {
             .filter(|candidate| self.archive_filter.matches(candidate))
             .collect::<Vec<_>>();
         candidates.sort_by(|left, right| self.compare_candidates(left, right));
-        candidates.retain(|candidate| self.archive_filter.matches(candidate));
         candidates
+    }
+
+    pub(crate) fn visible_candidates_with_rank(&self) -> Vec<(usize, &OptimizationCandidate)> {
+        let sorted = self.sorted_candidates();
+        sorted.into_iter().enumerate().collect()
     }
 
     pub(crate) fn selected_archive_index(&self) -> usize {
@@ -1223,6 +1227,14 @@ impl StrategyOptimizationState {
 
     pub(crate) fn selected_candidate(&self) -> Option<&OptimizationCandidate> {
         self.sorted_candidates().get(self.selected_archive_index).copied()
+    }
+
+    pub(crate) fn selected_candidate_rank(&self) -> usize {
+        self.selected_archive_index
+    }
+
+    pub(crate) fn total_candidate_count(&self) -> usize {
+        self.optimized_candidates().len()
     }
 
     pub(crate) fn incumbent_candidate(&self) -> Option<&OptimizationCandidate> {
@@ -2442,7 +2454,7 @@ pub(crate) fn candidate_status(candidate: &OptimizationCandidate) -> Optimizatio
     }
 }
 
-fn candidate_exit_ratio(candidate: &OptimizationCandidate) -> Option<f64> {
+pub(crate) fn candidate_exit_ratio(candidate: &OptimizationCandidate) -> Option<f64> {
     let trade_management = strategy_trade_management(candidate.config);
 
     if trade_management.stop_loss_points <= f64::EPSILON
@@ -2454,7 +2466,7 @@ fn candidate_exit_ratio(candidate: &OptimizationCandidate) -> Option<f64> {
     }
 }
 
-fn candidate_promotion_ready(candidate: &OptimizationCandidate) -> bool {
+pub(crate) fn candidate_promotion_ready(candidate: &OptimizationCandidate) -> bool {
     candidate.validation_trade_floor_met
         && candidate.validation_stability_score >= MIN_PROMOTION_STABILITY_SCORE
         && candidate.validation_realized_pnl > 0.0
@@ -2481,12 +2493,12 @@ fn parse_usize(raw: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        OptimizationAction, OptimizationArchiveFilter, OptimizationArchiveSort,
-        OptimizationCandidate, OptimizationCandidateBudget, OptimizationField,
+        OptimizationAction, OptimizationArchiveSort, OptimizationCandidate,
+        OptimizationCandidateBudget, OptimizationCandidateStatus, OptimizationField,
         OptimizationGenerationPoint, OptimizationMode, OptimizationObjective,
         OptimizationPanelFocus, OptimizationSessionSnapshot, OptimizationSessionStatus,
         OptimizationSignalPreview, OptimizationTradePreview, OptimizationWindow,
-        StrategyOptimizationState,
+        StrategyOptimizationState, candidate_status,
     };
     use crate::strategy_form::ReplayStrategyConfig;
     use chrono::{TimeZone, Utc};
@@ -3104,7 +3116,7 @@ mod tests {
             }
         }
 
-        assert_eq!(optimization_candidate_status(&candidate), status);
+        assert_eq!(candidate_status(&candidate), status);
         candidate
     }
 }

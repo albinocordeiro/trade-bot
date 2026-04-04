@@ -3,9 +3,10 @@ use crate::{
     render_runs::{format_signed, format_signed_usize},
     strategy_catalog::strategy_config_detail_lines,
     strategy_optimization::{
-        MAX_EXIT_REWARD_TO_RISK_RATIO, MIN_EXIT_REWARD_TO_RISK_RATIO, OptimizationCandidate,
+        MAX_EXIT_REWARD_TO_RISK_RATIO, MIN_EXIT_REWARD_TO_RISK_RATIO,
+        MIN_PROMOTION_STABILITY_SCORE, OptimizationCandidate, OptimizationCandidateStatus,
         OptimizationMode, OptimizationPanelFocus, StrategyOptimizationState, candidate_exit_ratio,
-        candidate_promotion_ready, candidate_status_label,
+        candidate_promotion_ready, candidate_status,
     },
 };
 use ratatui::{
@@ -107,7 +108,6 @@ pub(crate) fn draw_strategy_optimization_body(
         optimization_form.archive_sort().label(),
         visible_candidate_count,
         total_candidate_count,
-        optimization_form.optimized_candidates(),
     );
     candidate_lines.push(
         Line::from(format!(
@@ -117,6 +117,8 @@ pub(crate) fn draw_strategy_optimization_body(
         ))
         .style(Style::default().fg(Color::Yellow).bold()),
     );
+    candidate_lines
+        .push(Line::from(archive_status_summary_line(optimization_form.optimized_candidates())));
     candidate_lines.push(
         Line::from(
             "Archive controls: f cycle status bucket | o cycle sort | ] focus archive | j/k choose | Enter replay.",
@@ -171,6 +173,7 @@ pub(crate) fn draw_strategy_optimization_body(
             optimization_form.test_window_label(),
             optimization_form.selected_candidate_rank(),
             optimization_form.archive_filter().label(),
+            optimization_form.archive_sort().label(),
             visible_candidate_count,
             total_candidate_count,
             optimization_form.selected_candidate(),
@@ -489,6 +492,9 @@ fn selected_candidate_detail_lines(
         Line::from(
             "Archive row is this candidate's position inside the current visible archive after the active sort/filter. Training rank is shown separately to help spot overfitting.",
         ),
+        Line::from(format!(
+            "Current filter: {archive_filter_label} | current sort: {archive_sort_label} | visible {visible_candidate_count}/{total_candidate_count}"
+        )),
         Line::from("Abbreviations: PnL = profit and loss, PF = profit factor, EXP = expectancy (average net PnL per trade)."),
         Line::from(""),
         Line::from(format!("Scope: {} | Objective: {objective_label}", optimization_mode.label()))
@@ -809,10 +815,8 @@ fn archive_status_summary_line(candidates: &[OptimizationCandidate]) -> String {
     let summary = OptimizationCandidateStatus::ALL
         .into_iter()
         .map(|status| {
-            let count = candidates
-                .iter()
-                .filter(|candidate| optimization_candidate_status(candidate) == status)
-                .count();
+            let count =
+                candidates.iter().filter(|candidate| candidate_status(candidate) == status).count();
             format!("{} {count}", status.label())
         })
         .collect::<Vec<_>>()
