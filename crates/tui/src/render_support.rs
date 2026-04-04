@@ -9,6 +9,7 @@ use crate::{
     strategy_optimization::{OptimizationPanelFocus, StrategyOptimizationState},
     trades_tab::TradesTabState,
 };
+use chrono::Utc;
 use ratatui::{
     prelude::Stylize,
     style::{Color, Style},
@@ -261,30 +262,7 @@ where
                 Span::raw(status),
             ])
         }
-        ActiveTab::PaperTrading => {
-            let status = paper_trading.status_message().map(str::to_string).unwrap_or_else(|| {
-                if paper_trading.sessions().is_empty() {
-                    "Create a paper session from the Leaderboard tab to prepare live execution."
-                        .to_string()
-                } else {
-                    "Review saved paper sessions here. Stop a selected session with x.".to_string()
-                }
-            });
-
-            Line::from(vec![
-                Span::raw(format!("Paper sessions {}", paper_trading.sessions().len())),
-                Span::raw("  "),
-                Span::styled("↑/↓", Style::default().fg(Color::Cyan)),
-                Span::raw(" change selected session  "),
-                Span::styled("r", Style::default().fg(Color::Cyan)),
-                Span::raw(" refresh  "),
-                Span::styled("x", Style::default().fg(Color::Cyan)),
-                Span::raw(" stop selected  "),
-                Span::styled("Tab", Style::default().fg(Color::Cyan)),
-                Span::raw(" switch view  "),
-                Span::raw(status),
-            ])
-        }
+        ActiveTab::PaperTrading => paper_trading_controls_line(paper_trading),
         ActiveTab::Settings => {
             let mode = if settings_tab.is_editing() { "editing" } else { "navigation" };
             let status = settings_tab
@@ -342,5 +320,214 @@ pub(crate) fn replay_compare_summary(compare_state: &ReplayCompareState) -> Stri
         "Compare ready | press c to build overlay".to_string()
     } else {
         "Compare unavailable until you replay an optimized candidate.".to_string()
+    }
+}
+
+fn paper_trading_controls_line(paper_trading: &PaperTradingState) -> Line<'static> {
+    let status = paper_trading.status_message().map(str::to_string).unwrap_or_else(|| {
+        if paper_trading.sessions().is_empty() {
+            "Create a paper session from the Leaderboard tab to prepare live execution."
+                .to_string()
+        } else {
+            "Review saved paper sessions here, refresh with r, and use s/a/x to start, run, or stop the selected session."
+                .to_string()
+        }
+    });
+
+    let mut spans = vec![
+        Span::raw(format!("Paper sessions {}", paper_trading.sessions().len())),
+        Span::raw("  "),
+    ];
+
+    if let Some(session) = paper_trading.selected_session() {
+        spans.extend([
+            Span::raw(format!(
+                "Selected #{} {} {} {} {} {}",
+                session.id,
+                session.status.as_str().replace('_', " "),
+                session.provider,
+                session.environment,
+                session.root,
+                session.timeframe
+            )),
+            Span::raw("  "),
+            Span::raw(format!(
+                "Telemetry bars {} events {} refresh {}",
+                paper_trading.selected_recent_bars().len(),
+                paper_trading.selected_session_events().len(),
+                paper_trading_refresh_age_label(paper_trading)
+            )),
+            Span::raw("  "),
+            Span::raw(format!("Account {}", paper_trading_account_status_label(paper_trading))),
+            Span::raw("  "),
+            Span::raw(format!(
+                "Runtime {}",
+                paper_trading_runtime_label(paper_trading, session.id)
+            )),
+            Span::raw("  "),
+        ]);
+    }
+
+    spans.extend([
+        Span::styled("↑/↓", Style::default().fg(Color::Cyan)),
+        Span::raw(" change selected session  "),
+        Span::styled("s", Style::default().fg(Color::Cyan)),
+        Span::raw(" start  "),
+        Span::styled("a", Style::default().fg(Color::Cyan)),
+        Span::raw(" run loop  "),
+        Span::styled("r", Style::default().fg(Color::Cyan)),
+        Span::raw(" refresh  "),
+        Span::styled("x", Style::default().fg(Color::Cyan)),
+        Span::raw(" stop  "),
+        Span::styled("Tab", Style::default().fg(Color::Cyan)),
+        Span::raw(" switch view  "),
+        Span::raw(status),
+    ]);
+
+    Line::from(spans)
+}
+
+fn paper_trading_refresh_age_label(paper_trading: &PaperTradingState) -> String {
+    let Some(last_refresh_at) = paper_trading.last_refresh_at() else {
+        return "not yet".to_string();
+    };
+    let age = Utc::now().signed_duration_since(last_refresh_at).num_seconds().max(0);
+    format!("{age}s ago")
+}
+
+fn paper_trading_account_status_label(paper_trading: &PaperTradingState) -> String {
+    match paper_trading.selected_account_snapshot() {
+        Some(snapshot) => {
+            let connection = if snapshot.connected { "connected" } else { "disconnected" };
+            snapshot
+                .account_id
+                .as_ref()
+                .map(|account_id| format!("{connection} {account_id}"))
+                .unwrap_or_else(|| connection.to_string())
+        }
+        None => "snapshot n/a".to_string(),
+    }
+}
+
+fn paper_trading_runtime_label(paper_trading: &PaperTradingState, session_id: i64) -> String {
+    if paper_trading.active_runtime_session_id() == Some(session_id) {
+        return paper_trading
+            .active_runtime_pid()
+            .map(|pid| format!("active pid {pid}"))
+            .unwrap_or_else(|| "active".to_string());
+    }
+
+    paper_trading
+        .active_runtime_session_id()
+        .map(|active_session_id| format!("active on #{active_session_id}"))
+        .unwrap_or_else(|| "idle".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        paper_trading_account_status_label, paper_trading_controls_line,
+        paper_trading_runtime_label,
+    };
+    use crate::paper_trading_tab::{PaperTradingAccountSummary, PaperTradingState};
+    use tradebot_domain::{
+        Bar, ContractRoot, InstrumentId, PaperTradingEventLevel, PaperTradingProvider,
+        PaperTradingSessionStatus, Timeframe, TradingEnvironment,
+    };
+    use tradebot_storage::{StoredPaperTradingSession, StoredPaperTradingSessionEvent};
+
+    fn session(id: i64, status: PaperTradingSessionStatus) -> StoredPaperTradingSession {
+        StoredPaperTradingSession {
+            id,
+            created_at: "2026-04-04T14:00:00Z".to_string(),
+            updated_at: "2026-04-04T14:02:00Z".to_string(),
+            status,
+            provider: PaperTradingProvider::Ibkr,
+            environment: TradingEnvironment::Paper,
+            market_data_source: "databento".to_string(),
+            strategy_name: "moving_average_crossover".to_string(),
+            strategy_signature: format!("sig-{id}"),
+            strategy_config_json: "{}".to_string(),
+            simulation_settings_json: "{}".to_string(),
+            optimization_mode: "execution-aware".to_string(),
+            optimization_objective: "validation pnl".to_string(),
+            root: "MNQ".to_string(),
+            timeframe: "1m".to_string(),
+            selected_recorded_at: "2026-04-04T13:59:00Z".to_string(),
+            selected_test_start_at: "2026-04-04T13:00:00Z".to_string(),
+            selected_test_end_at: "2026-04-04T14:00:00Z".to_string(),
+            started_at: Some("2026-04-04T14:00:00Z".to_string()),
+            stopped_at: None,
+            latest_error: None,
+        }
+    }
+
+    fn event(session_id: i64, message: &str) -> StoredPaperTradingSessionEvent {
+        StoredPaperTradingSessionEvent {
+            session_id,
+            recorded_at: "2026-04-04T14:02:00Z".to_string(),
+            level: PaperTradingEventLevel::Info,
+            message: message.to_string(),
+        }
+    }
+
+    fn bar(minute: u32) -> Bar {
+        Bar {
+            instrument: InstrumentId::Continuous(ContractRoot::Mnq),
+            root: ContractRoot::Mnq,
+            timeframe: Timeframe::OneMinute,
+            timestamp: chrono::Utc::now() - chrono::Duration::minutes(i64::from(5 - minute)),
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+            volume: 10,
+        }
+    }
+
+    fn snapshot() -> PaperTradingAccountSummary {
+        PaperTradingAccountSummary {
+            connected: true,
+            account_id: Some("DU123456".to_string()),
+            cash_balance: Some(1000.0),
+            net_liquidation_value: Some(1010.0),
+            position_label: "MNQ long x1".to_string(),
+        }
+    }
+
+    #[test]
+    fn paper_trading_controls_line_surfaces_selected_session_telemetry() {
+        let mut state =
+            PaperTradingState::new(vec![session(7, PaperTradingSessionStatus::Running)]);
+        state.refresh_selected_session_context(
+            |session_id| Ok(vec![event(session_id, "runtime bootstrapped")]),
+            |_| Ok(vec![bar(1), bar(2)]),
+            |_| Ok(Some(snapshot())),
+        );
+        state.mark_runtime_started(7, 4321);
+
+        let rendered = paper_trading_controls_line(&state).to_string();
+
+        assert!(rendered.contains("Selected #7 running ibkr paper MNQ 1m"));
+        assert!(rendered.contains("Telemetry bars 2 events 1 refresh"));
+        assert!(rendered.contains("Account connected DU123456"));
+        assert!(rendered.contains("Runtime active pid 4321"));
+        assert!(rendered.contains("run loop"));
+    }
+
+    #[test]
+    fn paper_trading_runtime_label_tracks_other_active_session() {
+        let mut state =
+            PaperTradingState::new(vec![session(7, PaperTradingSessionStatus::Configured)]);
+        state.mark_runtime_started(9, 1234);
+
+        assert_eq!(paper_trading_runtime_label(&state, 7), "active on #9");
+    }
+
+    #[test]
+    fn paper_trading_account_status_handles_missing_snapshot() {
+        let state = PaperTradingState::new(vec![session(7, PaperTradingSessionStatus::Configured)]);
+
+        assert_eq!(paper_trading_account_status_label(&state), "snapshot n/a");
     }
 }
