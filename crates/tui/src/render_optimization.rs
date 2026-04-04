@@ -321,10 +321,8 @@ fn optimizer_session_lines(optimization_form: &StrategyOptimizationState) -> Vec
             optimization_form.archive_sort().label()
         )),
         Line::from(format!(
-            "Archive filter: {} (press f to cycle status buckets) | showing {}/{}",
-            optimization_form.archive_filter().label(),
-            optimization_form.sorted_candidates().len(),
-            optimization_form.optimized_candidates().len()
+            "Archive filter: {} (press f to cycle status buckets)",
+            optimization_form.archive_filter().label()
         )),
         Line::from(incumbent_summary).style(Style::default().fg(Color::Yellow).bold()),
         Line::from(session.latest_status.clone()),
@@ -476,7 +474,7 @@ fn selected_candidate_detail_lines(
         )
         .style(Style::default().fg(Color::Cyan)),
         Line::from(
-            "Validation rank is this candidate's position inside the elite archive after holdout scoring and health filtering. Training rank is shown separately to help spot overfitting.",
+            "Archive row is this candidate's position inside the currently visible filtered/sorted archive. Training rank is shown separately to help spot overfitting.",
         ),
         Line::from("Abbreviations: PnL = profit and loss, PF = profit factor, EXP = expectancy (average net PnL per trade)."),
         Line::from(""),
@@ -486,7 +484,7 @@ fn selected_candidate_detail_lines(
             "Archive filter: {archive_filter_label} | visible {visible_candidate_count}/{total_candidate_count} | sort {archive_sort_label}"
         )),
         Line::from(format!(
-            "Validation rank #{} | training rank #{}",
+            "Archive row #{} | training rank #{}",
             selected_candidate_index + 1,
             candidate.training_rank
         )),
@@ -778,7 +776,7 @@ fn validation_first_candidate_intro_lines(
             "Focus Archive with ] and use j/k to move the highlighted candidate before pressing Enter to replay it.",
         ),
         Line::from(
-            "Left-list order = final validation score, highest first. Training rank is shown only as context.",
+            "Left-list order follows the current filter and sort. Training rank is shown only as context so overfit winners remain obvious.",
         ),
         Line::from(format!(
             "The three headline numbers are: validation score | validation objective | training objective. Objective = {}.",
