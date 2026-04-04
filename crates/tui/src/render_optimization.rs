@@ -1062,9 +1062,8 @@ fn validation_guardrail_lines(candidate: &OptimizationCandidate) -> Vec<Line<'st
 #[cfg(test)]
 mod tests {
     use super::{
-        candidate_status_label, next_action_copy, ranked_candidate_lines,
-        selected_candidate_detail_lines, sparkline_points, validation_first_candidate_intro_lines,
-        validation_ranking_rule,
+        candidate_status_label, next_action_copy, selected_candidate_detail_lines,
+        sparkline_points, validation_first_candidate_intro_lines, validation_ranking_rule,
     };
     use crate::{
         OptimizationCandidate, ReplayStrategyConfig, strategy_optimization::OptimizationMode,
@@ -1091,16 +1090,25 @@ mod tests {
     }
 
     #[test]
-    fn archive_status_summary_line_reports_bucket_counts() {
-        let ready = sample_candidate();
-        let mut unstable = sample_candidate();
-        unstable.validation_stability_score = 10.0;
+    fn archive_intro_copy_shows_filter_sort_and_visible_count() {
+        let lines = validation_first_candidate_intro_lines(
+            OptimizationMode::ExecutionAware,
+            "Highest validation net PnL",
+            "promotion-ready",
+            "decision priority",
+            2,
+            5,
+        );
 
-        let summary = archive_status_summary_line(&[ready, unstable]);
+        let rendered = lines
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
 
-        assert!(summary.contains("promotion-ready 1"));
-        assert!(summary.contains("unstable 1"));
-        assert!(summary.contains("fails-held-out-test 0"));
+        assert!(rendered.contains("promotion-ready"));
+        assert!(rendered.contains("decision priority"));
+        assert!(rendered.contains("Showing 2 of 5"));
     }
 
     #[test]
@@ -1138,40 +1146,23 @@ mod tests {
     }
 
     #[test]
-    fn archive_copy_tracks_visible_order_instead_of_validation_rank_wording() {
-        let summary =
-            ranked_candidate_lines(1, &sample_candidate(), true, OptimizationMode::ExecutionAware);
-        assert!(summary[0].to_string().contains("archive row #2"));
-        assert!(!summary[0].to_string().contains("validation rank"));
-
-        let details = selected_candidate_detail_lines(
-            "Validation score",
+    fn selected_candidate_detail_lines_explain_empty_filtered_archive() {
+        let lines = selected_candidate_detail_lines(
+            "Highest validation net PnL",
             OptimizationMode::ExecutionAware,
             "train",
             "validate",
             "test",
-            1,
-            Some(&sample_candidate()),
+            0,
+            "promotion-ready",
+            "decision priority",
+            0,
+            3,
+            None,
         );
-        assert!(
-            details
-                .iter()
-                .any(|line| line.to_string().contains("Archive row #2 | training rank #1"))
-        );
-        assert!(details.iter().any(|line| line.to_string().contains("current visible archive")));
-    }
 
-    #[test]
-    fn archive_intro_copy_mentions_visible_sort_order() {
-        let intro = validation_first_candidate_intro_lines(
-            OptimizationMode::ExecutionAware,
-            "Validation score",
-            "Decision priority",
-        );
-        assert!(intro[0].to_string().contains("visible order follows the current archive sort"));
-        assert!(
-            intro[3].to_string().contains("Archive row numbers reflect the current visible order")
-        );
+        assert!(lines[0].to_string().contains("promotion-ready"));
+        assert!(lines[0].to_string().contains("Press f"));
     }
 
     fn sample_candidate() -> OptimizationCandidate {

@@ -3010,47 +3010,101 @@ mod tests {
     }
 
     #[test]
-    fn archive_filter_cycles_status_buckets_without_relabeling_global_rank() {
+    fn archive_filter_cycles_status_buckets_and_updates_visible_candidates() {
         let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
             FairValueGapConfig::default(),
         ));
         let mut session = sample_session(OptimizationSessionStatus::Paused);
-        let promotion_ready = session.elite_candidates[0].clone();
 
-        let mut thin_evidence = promotion_ready.clone();
-        thin_evidence.validation_trade_floor_met = false;
-        thin_evidence.validation_closed_trades = 2;
-        thin_evidence.test_closed_trades = 0;
+        let mut promotion_ready = session.elite_candidates[0].clone();
+        promotion_ready.validation_score = 30.0;
+        promotion_ready.validation_realized_pnl = 15.0;
+        promotion_ready.validation_closed_trades = 8;
+        promotion_ready.validation_trade_floor_met = true;
+        promotion_ready.validation_profit_factor = 1.8;
+        promotion_ready.validation_expectancy = 2.5;
+        promotion_ready.validation_stability_score = 85.0;
+        promotion_ready.test_closed_trades = 5;
+        promotion_ready.test_realized_pnl = 7.0;
+        promotion_ready.test_profit_factor = 1.4;
+        promotion_ready.test_expectancy = 1.2;
+        if let ReplayStrategyConfig::FairValueGap(mut cfg) = promotion_ready.config {
+            cfg.min_gap_points = 2.0;
+            promotion_ready.config = ReplayStrategyConfig::FairValueGap(cfg);
+        }
 
-        let mut unstable = promotion_ready.clone();
-        unstable.validation_stability_score = 25.0;
+        let mut needs_review = promotion_ready.clone();
+        needs_review.validation_score = 20.0;
+        needs_review.validation_realized_pnl = 0.0;
+        if let ReplayStrategyConfig::FairValueGap(mut cfg) = needs_review.config {
+            cfg.min_gap_points = 3.0;
+            needs_review.config = ReplayStrategyConfig::FairValueGap(cfg);
+        }
 
-        session.elite_candidates = vec![thin_evidence, promotion_ready, unstable];
+        let mut thin_evidence = session.elite_candidates[0].clone();
+        thin_evidence.validation_score = 10.0;
+        if let ReplayStrategyConfig::FairValueGap(mut cfg) = thin_evidence.config {
+            cfg.min_gap_points = 4.0;
+            thin_evidence.config = ReplayStrategyConfig::FairValueGap(cfg);
+        }
+
+        session.elite_candidates = vec![promotion_ready, needs_review, thin_evidence];
         state.load_optimizer_session(session);
 
         assert_eq!(state.archive_filter(), OptimizationArchiveFilter::All);
-        assert_eq!(state.visible_candidate_count(), 3);
+        assert_eq!(state.sorted_candidates().len(), 3);
 
         assert!(matches!(state.handle_key(KeyCode::Char('f')), OptimizationAction::Redraw));
-        assert_eq!(state.archive_filter(), OptimizationArchiveFilter::PromotionReady);
-        assert_eq!(state.visible_candidate_count(), 1);
-        assert_eq!(state.selected_candidate_rank(), Some(2));
         assert_eq!(
-            state.selected_candidate().map(candidate_status_label),
-            Some("promotion-ready")
+            state.archive_filter(),
+            OptimizationArchiveFilter::Status(super::OptimizationCandidateStatus::PromotionReady)
+        );
+        assert_eq!(state.sorted_candidates().len(), 1);
+        assert_eq!(
+            state.selected_candidate().map(|candidate| candidate.validation_score),
+            Some(30.0)
         );
 
         assert!(matches!(state.handle_key(KeyCode::Char('f')), OptimizationAction::Redraw));
-        assert_eq!(state.archive_filter(), OptimizationArchiveFilter::NeedsReview);
-        assert_eq!(state.visible_candidate_count(), 0);
-        assert!(state.selected_candidate().is_none());
+        assert_eq!(
+            state.archive_filter(),
+            OptimizationArchiveFilter::Status(super::OptimizationCandidateStatus::NeedsReview)
+        );
+        assert_eq!(state.sorted_candidates().len(), 1);
+        assert_eq!(
+            state.selected_candidate().map(|candidate| candidate.validation_score),
+            Some(20.0)
+        );
 
         assert!(matches!(state.handle_key(KeyCode::Char('f')), OptimizationAction::Redraw));
-        assert_eq!(state.archive_filter(), OptimizationArchiveFilter::ThinEvidence);
-        assert_eq!(state.visible_candidate_count(), 1);
         assert_eq!(
-            state.selected_candidate().map(candidate_status_label),
-            Some("thin-evidence")
+            state.archive_filter(),
+            OptimizationArchiveFilter::Status(super::OptimizationCandidateStatus::ThinEvidence)
+        );
+        assert_eq!(state.sorted_candidates().len(), 1);
+        assert_eq!(
+            state.selected_candidate().map(|candidate| candidate.validation_score),
+            Some(10.0)
+        );
+    }
+
+    #[test]
+    fn archive_filter_handles_empty_buckets_without_leaving_a_selected_candidate() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+        state.load_optimizer_session(sample_session(OptimizationSessionStatus::Paused));
+
+        assert!(matches!(state.handle_key(KeyCode::Char('f')), OptimizationAction::Redraw));
+        assert_eq!(
+            state.archive_filter(),
+            OptimizationArchiveFilter::Status(super::OptimizationCandidateStatus::PromotionReady)
+        );
+        assert!(state.sorted_candidates().is_empty());
+        assert!(state.selected_candidate().is_none());
+        assert_eq!(
+            state.status_message(),
+            Some("Archive filter changed to promotion-ready (showing 0/1).")
         );
     }
 
