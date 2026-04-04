@@ -1,5 +1,6 @@
 use anyhow::Result;
 use crossterm::event::KeyCode;
+use tradebot_domain::Bar;
 use tradebot_storage::{StoredPaperTradingSession, StoredPaperTradingSessionEvent};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,13 +16,20 @@ pub(crate) enum PaperTradingAction {
 pub(crate) struct PaperTradingState {
     sessions: Vec<StoredPaperTradingSession>,
     session_events: Vec<StoredPaperTradingSessionEvent>,
+    recent_bars: Vec<Bar>,
     selected_index: usize,
     status_message: Option<String>,
 }
 
 impl PaperTradingState {
     pub(crate) fn new(sessions: Vec<StoredPaperTradingSession>) -> Self {
-        Self { sessions, session_events: Vec::new(), selected_index: 0, status_message: None }
+        Self {
+            sessions,
+            session_events: Vec::new(),
+            recent_bars: Vec::new(),
+            selected_index: 0,
+            status_message: None,
+        }
     }
 
     pub(crate) fn sessions(&self) -> &[StoredPaperTradingSession] {
@@ -40,6 +48,10 @@ impl PaperTradingState {
         &self.session_events
     }
 
+    pub(crate) fn selected_recent_bars(&self) -> &[Bar] {
+        &self.recent_bars
+    }
+
     pub(crate) fn status_message(&self) -> Option<&str> {
         self.status_message.as_deref()
     }
@@ -52,6 +64,7 @@ impl PaperTradingState {
         &mut self,
         load_sessions: impl Fn() -> Result<Vec<StoredPaperTradingSession>>,
         load_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
+        load_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
     ) {
         match load_sessions() {
             Ok(sessions) => {
@@ -59,7 +72,7 @@ impl PaperTradingState {
                 if self.selected_index >= self.sessions.len() {
                     self.selected_index = self.sessions.len().saturating_sub(1);
                 }
-                self.refresh_selected_session_events(load_events);
+                self.refresh_selected_session_context(load_events, load_recent_bars);
             }
             Err(error) => {
                 self.status_message = Some(format!("Could not refresh paper sessions: {error}"));
@@ -67,27 +80,44 @@ impl PaperTradingState {
         }
     }
 
-    pub(crate) fn refresh_selected_session_events(
+    pub(crate) fn refresh_selected_session_context(
         &mut self,
         load_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
+        load_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
     ) {
         let Some(session_id) = self.selected_session().map(|session| session.id) else {
             self.session_events.clear();
+            self.recent_bars.clear();
             self.status_message = None;
             return;
         };
 
+        let mut issues = Vec::new();
+
         match load_events(session_id) {
-            Ok(events) => {
-                self.session_events = events;
-                self.status_message = None;
-            }
+            Ok(events) => self.session_events = events,
             Err(error) => {
                 self.session_events.clear();
-                self.status_message =
-                    Some(format!("Could not load paper session {session_id} events: {error}"));
+                issues.push(format!("events: {error}"));
             }
         }
+
+        match load_recent_bars(session_id) {
+            Ok(bars) => self.recent_bars = bars,
+            Err(error) => {
+                self.recent_bars.clear();
+                issues.push(format!("recent bars: {error}"));
+            }
+        }
+
+        self.status_message = if issues.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Could not fully refresh paper session {session_id}: {}",
+                issues.join(" | ")
+            ))
+        };
     }
 
     pub(crate) fn handle_key(&mut self, key_code: KeyCode) -> PaperTradingAction {
@@ -120,7 +150,8 @@ mod tests {
     use super::{PaperTradingAction, PaperTradingState};
     use crossterm::event::KeyCode;
     use tradebot_domain::{
-        PaperTradingEventLevel, PaperTradingProvider, PaperTradingSessionStatus, TradingEnvironment,
+        Bar, ContractRoot, InstrumentId, PaperTradingEventLevel, PaperTradingProvider,
+        PaperTradingSessionStatus, Timeframe, TradingEnvironment,
     };
     use tradebot_storage::{StoredPaperTradingSession, StoredPaperTradingSessionEvent};
 
@@ -159,6 +190,20 @@ mod tests {
         }
     }
 
+    fn bar() -> Bar {
+        Bar {
+            instrument: InstrumentId::Continuous(ContractRoot::Mnq),
+            root: ContractRoot::Mnq,
+            timeframe: Timeframe::OneMinute,
+            timestamp: chrono::Utc::now(),
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+            volume: 10,
+        }
+    }
+
     #[test]
     fn navigates_and_returns_start_and_stop_actions() {
         let mut state = PaperTradingState::new(vec![
@@ -180,9 +225,11 @@ mod tests {
         state.refresh(
             || Ok(vec![session(1, PaperTradingSessionStatus::Running)]),
             |session_id| Ok(vec![event(session_id, "runtime bootstrapped")]),
+            |_| Ok(vec![bar()]),
         );
 
         assert_eq!(state.selected_session_events().len(), 1);
+        assert_eq!(state.selected_recent_bars().len(), 1);
         assert_eq!(state.selected_session_events()[0].message, "runtime bootstrapped");
         assert!(state.status_message().is_none());
     }

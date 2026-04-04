@@ -31,7 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tradebot_backtest::{BacktestReplay, TradeQualityMetrics};
-use tradebot_domain::SimulationSettings;
+use tradebot_domain::{Bar, SimulationSettings};
 use tradebot_engine::PropRuleGuard;
 use tradebot_storage::{
     OperatorSnapshot, StoredOptimizedStrategyResult, StoredPaperTradingSession,
@@ -289,6 +289,7 @@ pub fn run_replay_dashboard<S, G, F, O, C>(
     load_strategy_leaderboard: impl Fn() -> Result<Vec<StoredOptimizedStrategyResult>>,
     load_paper_trading_sessions: impl Fn() -> Result<Vec<StoredPaperTradingSession>>,
     load_paper_trading_session_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
+    load_paper_trading_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
     create_paper_trading_session: impl Fn(
         &StoredOptimizedStrategyResult,
     ) -> Result<StoredPaperTradingSession>,
@@ -342,6 +343,7 @@ where
         load_strategy_leaderboard,
         load_paper_trading_sessions,
         load_paper_trading_session_events,
+        load_paper_trading_recent_bars,
         create_paper_trading_session,
         start_paper_trading_session,
         stop_paper_trading_session,
@@ -374,6 +376,7 @@ fn run_loop<B, S, G, F, O, C>(
     load_strategy_leaderboard: impl Fn() -> Result<Vec<StoredOptimizedStrategyResult>>,
     load_paper_trading_sessions: impl Fn() -> Result<Vec<StoredPaperTradingSession>>,
     load_paper_trading_session_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
+    load_paper_trading_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
     create_paper_trading_session: impl Fn(
         &StoredOptimizedStrategyResult,
     ) -> Result<StoredPaperTradingSession>,
@@ -643,10 +646,11 @@ where
                             };
                             match create_paper_trading_session(entry) {
                                 Ok(session) => {
-                                    paper_trading
-                                        .refresh(&load_paper_trading_sessions, |session_id| {
-                                            load_paper_trading_session_events(session_id)
-                                        });
+                                    paper_trading.refresh(
+                                        &load_paper_trading_sessions,
+                                        |session_id| load_paper_trading_session_events(session_id),
+                                        |session_id| load_paper_trading_recent_bars(session_id),
+                                    );
                                     paper_trading.set_status(format!(
                                         "Created paper session {} for {}.",
                                         session.id, session.strategy_name
@@ -669,9 +673,11 @@ where
                     match paper_trading.handle_key(key.code) {
                         PaperTradingAction::Redraw => continue,
                         PaperTradingAction::RefreshRequested => {
-                            paper_trading.refresh(&load_paper_trading_sessions, |session_id| {
-                                load_paper_trading_session_events(session_id)
-                            });
+                            paper_trading.refresh(
+                                &load_paper_trading_sessions,
+                                |session_id| load_paper_trading_session_events(session_id),
+                                |session_id| load_paper_trading_recent_bars(session_id),
+                            );
                             continue;
                         }
                         PaperTradingAction::StartSelected(session_id) => {
@@ -682,6 +688,7 @@ where
                                         |selected_id| {
                                             load_paper_trading_session_events(selected_id)
                                         },
+                                        |selected_id| load_paper_trading_recent_bars(selected_id),
                                     );
                                     paper_trading.set_status(format!(
                                         "Started paper session {} for {}. Run `paper run --session-id {}` in another terminal to keep the autonomous loop polling.",
@@ -704,6 +711,7 @@ where
                                         |selected_id| {
                                             load_paper_trading_session_events(selected_id)
                                         },
+                                        |selected_id| load_paper_trading_recent_bars(selected_id),
                                     );
                                     paper_trading.set_status(format!(
                                         "Stopped paper session {} for {}.",
@@ -751,9 +759,11 @@ where
                         if previous_tab != ActiveTab::PaperTrading
                             && active_tab == ActiveTab::PaperTrading
                         {
-                            paper_trading.refresh(&load_paper_trading_sessions, |session_id| {
-                                load_paper_trading_session_events(session_id)
-                            });
+                            paper_trading.refresh(
+                                &load_paper_trading_sessions,
+                                |session_id| load_paper_trading_session_events(session_id),
+                                |session_id| load_paper_trading_recent_bars(session_id),
+                            );
                         }
                     }
                     KeyCode::BackTab | KeyCode::Char('h') => {
@@ -776,9 +786,11 @@ where
                         if previous_tab != ActiveTab::PaperTrading
                             && active_tab == ActiveTab::PaperTrading
                         {
-                            paper_trading.refresh(&load_paper_trading_sessions, |session_id| {
-                                load_paper_trading_session_events(session_id)
-                            });
+                            paper_trading.refresh(
+                                &load_paper_trading_sessions,
+                                |session_id| load_paper_trading_session_events(session_id),
+                                |session_id| load_paper_trading_recent_bars(session_id),
+                            );
                         }
                     }
                     KeyCode::Right | KeyCode::Up if active_tab == ActiveTab::Replay => {

@@ -1,11 +1,15 @@
-use crate::paper_trading_tab::PaperTradingState;
+use crate::{
+    bar_aggregation::ChartBar, candlestick_chart::CandlestickChart,
+    paper_trading_tab::PaperTradingState,
+};
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     prelude::Stylize,
     style::{Color, Style},
     text::{Line, Text},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph, Widget, Wrap},
 };
+use tradebot_domain::{Bar, Timeframe};
 use tradebot_storage::StoredPaperTradingSession;
 
 pub(crate) fn draw_paper_trading_body(
@@ -15,11 +19,11 @@ pub(crate) fn draw_paper_trading_body(
 ) {
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+        .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
         .split(area);
     let detail_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(13), Constraint::Min(8)])
+        .constraints([Constraint::Length(10), Constraint::Min(12), Constraint::Min(8)])
         .split(chunks[1]);
 
     let list_lines = if paper_trading.sessions().is_empty() {
@@ -96,11 +100,12 @@ pub(crate) fn draw_paper_trading_body(
             .wrap(Wrap { trim: false }),
         detail_chunks[0],
     );
+    draw_recent_bars_panel(frame, detail_chunks[1], paper_trading.selected_recent_bars());
     frame.render_widget(
         Paragraph::new(Text::from(event_lines))
             .block(Block::default().borders(Borders::ALL).title("Recent Session Events"))
             .wrap(Wrap { trim: false }),
-        detail_chunks[1],
+        detail_chunks[2],
     );
 }
 
@@ -127,9 +132,12 @@ fn paper_trading_detail_lines(
         Line::from(format!("Created: {}", session.created_at)),
         Line::from(format!("Updated: {}", session.updated_at)),
         Line::from(
-            "Workflow: create from Leaderboard -> press s here to start -> run autonomous runtime from CLI for now.",
+            "Workflow: create from Leaderboard -> press s here to start -> use this tab to inspect bars/events.",
         )
         .style(Style::default().fg(Color::Cyan)),
+        Line::from(
+            "Runtime today: autonomous `paper run` still stays in the CLI, but this tab now surfaces the latest bars and event trail.",
+        ),
     ];
 
     if let Some(started_at) = &session.started_at {
@@ -179,4 +187,131 @@ fn paper_trading_event_lines(paper_trading: &PaperTradingState) -> Vec<Line<'sta
             ]
         })
         .collect()
+}
+
+fn draw_recent_bars_panel(frame: &mut ratatui::Frame<'_>, area: Rect, recent_bars: &[Bar]) {
+    if recent_bars.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Text::from(vec![
+                Line::from("No recent broker bars loaded yet."),
+                Line::from(
+                    "Press r to refresh this session context after the gateway/session is ready.",
+                )
+                .style(Style::default().fg(Color::Cyan)),
+            ]))
+            .block(Block::default().borders(Borders::ALL).title("Recent Broker Bars"))
+            .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+        .split(area);
+
+    let chart_bars = paper_chart_bars(recent_bars);
+    CandlestickChart::new(
+        &chart_bars,
+        None,
+        paper_chart_interval_minutes(recent_bars),
+        false,
+        None,
+    )
+    .render(chunks[0], frame.buffer_mut());
+
+    frame.render_widget(
+        Paragraph::new(Text::from(recent_bar_lines(recent_bars)))
+            .block(Block::default().borders(Borders::ALL).title("Recent Bar Detail"))
+            .wrap(Wrap { trim: false }),
+        chunks[1],
+    );
+}
+
+fn paper_chart_bars(recent_bars: &[Bar]) -> Vec<ChartBar> {
+    recent_bars
+        .iter()
+        .map(|bar| ChartBar {
+            timestamp: bar.timestamp,
+            open: bar.open,
+            high: bar.high,
+            low: bar.low,
+            close: bar.close,
+            volume: bar.volume,
+            replay_signal_marker: None,
+            compare_base_marker: None,
+            compare_candidate_marker: None,
+            trade_entry_marker: None,
+            trade_exit_marker: None,
+        })
+        .collect()
+}
+
+fn paper_chart_interval_minutes(recent_bars: &[Bar]) -> usize {
+    match recent_bars.last().map(|bar| bar.timeframe).unwrap_or(Timeframe::OneMinute) {
+        Timeframe::OneMinute => 1,
+        Timeframe::FiveMinutes => 5,
+    }
+}
+
+fn recent_bar_lines(recent_bars: &[Bar]) -> Vec<Line<'static>> {
+    recent_bars
+        .iter()
+        .rev()
+        .take(8)
+        .map(|bar| {
+            Line::from(format!(
+                "{}  o:{:.2} h:{:.2} l:{:.2} c:{:.2} v:{}",
+                bar.timestamp.format("%m-%d %H:%M"),
+                bar.open,
+                bar.high,
+                bar.low,
+                bar.close,
+                bar.volume
+            ))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{paper_chart_bars, paper_chart_interval_minutes, recent_bar_lines};
+    use chrono::{TimeZone, Utc};
+    use tradebot_domain::{Bar, ContractRoot, InstrumentId, Timeframe};
+
+    fn bar(timeframe: Timeframe, minute: u32) -> Bar {
+        Bar {
+            instrument: InstrumentId::Continuous(ContractRoot::Mnq),
+            root: ContractRoot::Mnq,
+            timeframe,
+            timestamp: Utc.with_ymd_and_hms(2026, 4, 4, 14, minute, 0).unwrap(),
+            open: 10.0,
+            high: 12.0,
+            low: 9.0,
+            close: 11.0,
+            volume: 100,
+        }
+    }
+
+    #[test]
+    fn paper_chart_helpers_preserve_bar_shape() {
+        let bars = vec![bar(Timeframe::OneMinute, 1), bar(Timeframe::OneMinute, 2)];
+        let chart_bars = paper_chart_bars(&bars);
+
+        assert_eq!(chart_bars.len(), 2);
+        assert_eq!(chart_bars[0].open, 10.0);
+        assert_eq!(chart_bars[1].close, 11.0);
+        assert_eq!(paper_chart_interval_minutes(&bars), 1);
+    }
+
+    #[test]
+    fn recent_bar_lines_show_newest_bars_first() {
+        let bars = vec![bar(Timeframe::FiveMinutes, 1), bar(Timeframe::FiveMinutes, 2)];
+        let rendered =
+            recent_bar_lines(&bars).into_iter().map(|line| line.to_string()).collect::<Vec<_>>();
+
+        assert!(rendered[0].contains("04-04 14:02"));
+        assert_eq!(paper_chart_interval_minutes(&bars), 5);
+    }
 }

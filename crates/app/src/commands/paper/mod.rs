@@ -2,7 +2,7 @@ use crate::cli::PaperCommand;
 use crate::config::AppConfig;
 use crate::provider_runtime::{load_provider_account_snapshot, load_provider_recent_bars};
 use anyhow::{Result, bail};
-use tradebot_domain::{OrderSide, Timeframe, TradingEnvironment, TradingProvider};
+use tradebot_domain::{Bar, OrderSide, Timeframe, TradingEnvironment, TradingProvider};
 use tradebot_storage::SqliteRepository;
 
 mod display;
@@ -225,4 +225,16 @@ pub(super) fn start_paper_trading_session_for_tui(
     session_id: i64,
 ) -> Result<tradebot_storage::StoredPaperTradingSession> {
     session::start_paper_trading_session(repository, config, session_id)
+}
+
+pub(super) fn load_recent_bars_for_tui(
+    repository: &SqliteRepository,
+    config: &AppConfig,
+    session_id: i64,
+    limit: usize,
+) -> Result<Vec<Bar>> {
+    let session = load_required_paper_session(repository, session_id)?;
+    let root = parse_paper_session_root(&session)?;
+    let timeframe = session::parse_paper_session_timeframe(&session)?;
+    load_provider_recent_bars(config, &session, root, timeframe, limit)
 }
