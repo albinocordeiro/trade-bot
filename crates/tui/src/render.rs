@@ -904,10 +904,11 @@ fn format_rate(rate: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        candle_lines, event_lines, format_bars_per_second, format_rate, replay_compare_summary,
+        candle_lines, event_lines, format_bars_per_second, format_rate,
         replay_summary_compare_line, replay_summary_legend_line,
     };
     use crate::bar_aggregation::ChartBar;
+    use crate::render_support::replay_compare_summary;
     use crate::replay_compare::{ReplayCompareOverlay, ReplayCompareState, ReplaySignalMarker};
     use crate::strategy_form::ReplayStrategyConfig;
     use chrono::{TimeZone, Utc};
