@@ -104,7 +104,7 @@ impl LivePaperRuntime {
 
     pub fn bootstrap<B>(&mut self, broker: &mut B) -> Result<BootstrapSummary>
     where
-        B: LivePaperBroker,
+        B: LivePaperBroker + ?Sized,
     {
         let bars = normalize_bars(broker.latest_bars(&self.request)?);
         if bars.len() < 2 {
@@ -128,7 +128,7 @@ impl LivePaperRuntime {
 
     pub fn poll_once<B>(&mut self, broker: &mut B) -> Result<PollSummary>
     where
-        B: LivePaperBroker,
+        B: LivePaperBroker + ?Sized,
     {
         let mut notes = Vec::new();
         self.reconcile_broker_position(broker, "pre-poll", &mut notes)?;
@@ -197,7 +197,7 @@ impl LivePaperRuntime {
         notes: &mut Vec<String>,
     ) -> Result<usize>
     where
-        B: LivePaperBroker,
+        B: LivePaperBroker + ?Sized,
     {
         self.push_recent_bar(bar.clone());
 
@@ -263,7 +263,7 @@ impl LivePaperRuntime {
         notes: &mut Vec<String>,
     ) -> Result<usize>
     where
-        B: LivePaperBroker,
+        B: LivePaperBroker + ?Sized,
     {
         let actions = broker_actions_for_transition(before, after);
         let mut routed_orders = 0;
@@ -295,7 +295,7 @@ impl LivePaperRuntime {
         notes: &mut Vec<String>,
     ) -> Result<()>
     where
-        B: LivePaperBroker,
+        B: LivePaperBroker + ?Sized,
     {
         let expected = self.paper_sink.snapshot().position;
         let expected_label = describe_position(expected.as_ref());
