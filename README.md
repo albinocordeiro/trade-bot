@@ -9,6 +9,7 @@ Rust workspace for a futures research and operator workflow focused on:
 - optional Telegram and SMS delivery for signal replay
 
 For the current IBKR paper-trading path, see [IBKR_SETUP.md](IBKR_SETUP.md).
+For a developer-oriented summary of the current provider-runtime and TUI cleanup split, see [CLEANUP_REVIEW.md](CLEANUP_REVIEW.md).
 
 ## Current Product Functionality
 
