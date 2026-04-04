@@ -7,7 +7,7 @@ use super::{
 use crate::config::AppConfig;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use std::{collections::VecDeque, fs, path::PathBuf};
+use std::{collections::VecDeque, fmt::Write as _, fs, path::PathBuf};
 use tradebot_backtest::{
     BacktestConfig, BacktestReport, BacktestService, TradeQualityMetrics, analyze_realized_pnls,
 };
@@ -17,7 +17,7 @@ use tradebot_engine::{
     StaticPropRuleGuard,
 };
 use tradebot_execution::{AlertExecutionSink, TelegramSender, TwilioSmsSender};
-use tradebot_storage::{BacktestRunMetadata, SqliteRepository};
+use tradebot_storage::{BacktestRunMetadata, SqliteRepository, StoredRunSummary};
 use tradebot_strategy_sdk::StrategyRegistry;
 use tradebot_tui::{
     ChartTimeframe, PlaybackSettings, ReplayCompareOverlay, ReplayStrategyConfig,
@@ -286,6 +286,7 @@ pub(super) fn run_tui_replay(
         },
         |run_name| load_run_trade_quality(repository, run_name),
         |run_name| export_run_trades_csv(repository, run_name),
+        |run_name| export_run_journal_markdown(repository, run_name),
         || repository.load_top_optimized_strategy_results(3),
         || repository.load_recent_paper_trading_sessions(10),
         |entry| {
@@ -407,6 +408,228 @@ fn export_run_trades_csv(repository: &SqliteRepository, run_name: &str) -> Resul
     Ok(output_path)
 }
 
+fn export_run_journal_markdown(repository: &SqliteRepository, run_name: &str) -> Result<PathBuf> {
+    let recent_runs = repository.load_recent_runs(100)?;
+    let Some(selected_index) = recent_runs.iter().position(|run| run.name == run_name) else {
+        bail!("Could not find saved run {run_name} in recent history.");
+    };
+
+    let selected_run = &recent_runs[selected_index];
+    let comparison_run = recent_runs.get(selected_index + 1);
+    let walk_forward_peer = find_walk_forward_peer(&recent_runs, selected_run);
+    let trade_quality = load_run_trade_quality(repository, run_name).ok();
+
+    let export_dir = PathBuf::from("exports");
+    fs::create_dir_all(&export_dir)?;
+
+    let output_path = export_dir.join(format!("{}-journal.md", sanitize_filename(run_name)));
+    fs::write(
+        &output_path,
+        build_run_journal_markdown(
+            selected_run,
+            comparison_run,
+            walk_forward_peer,
+            trade_quality.as_ref(),
+        ),
+    )?;
+    Ok(output_path)
+}
+
+fn build_run_journal_markdown(
+    selected_run: &StoredRunSummary,
+    comparison_run: Option<&StoredRunSummary>,
+    walk_forward_peer: Option<&StoredRunSummary>,
+    trade_quality: Option<&TradeQualityMetrics>,
+) -> String {
+    let mut markdown = String::new();
+
+    writeln!(&mut markdown, "# Research Journal Snapshot: {}", selected_run.name).unwrap();
+    writeln!(&mut markdown).unwrap();
+    writeln!(&mut markdown, "## Snapshot").unwrap();
+    writeln!(&mut markdown, "- Saved: {}", selected_run.created_at).unwrap();
+    writeln!(&mut markdown, "- Kind: {}", human_run_kind_label(&selected_run.run_kind)).unwrap();
+    writeln!(
+        &mut markdown,
+        "- Strategy: {}",
+        selected_run.strategy_name
+    )
+    .unwrap();
+    writeln!(
+        &mut markdown,
+        "- Market: {} {}",
+        selected_run.root, selected_run.timeframe
+    )
+    .unwrap();
+    writeln!(
+        &mut markdown,
+        "- Range: {} -> {}",
+        selected_run.start_at, selected_run.end_at
+    )
+    .unwrap();
+    if let Some(rank) = selected_run.run_rank {
+        writeln!(&mut markdown, "- Optimization rank: #{rank}").unwrap();
+    }
+    if let Some(group) = &selected_run.run_group {
+        writeln!(&mut markdown, "- Run group: {group}").unwrap();
+    }
+
+    writeln!(&mut markdown).unwrap();
+    writeln!(&mut markdown, "## Performance").unwrap();
+    writeln!(
+        &mut markdown,
+        "- Net PnL: {:.2} (gross {:.2}, fees {:.2})",
+        selected_run.realized_pnl,
+        selected_run.gross_realized_pnl,
+        selected_run.commissions_paid
+    )
+    .unwrap();
+    writeln!(
+        &mut markdown,
+        "- Max drawdown: {:.2}",
+        selected_run.max_drawdown
+    )
+    .unwrap();
+    writeln!(
+        &mut markdown,
+        "- Signals: {} | Closed trades: {} | Bars processed: {}",
+        selected_run.generated_signals,
+        selected_run.closed_trades,
+        selected_run.processed_bars
+    )
+    .unwrap();
+
+    writeln!(&mut markdown).unwrap();
+    writeln!(&mut markdown, "## Trade Quality").unwrap();
+    match trade_quality {
+        Some(metrics) if selected_run.closed_trades > 0 => {
+            writeln!(
+                &mut markdown,
+                "- Win rate: {:.1}% | Expectancy: {:.2} | Profit factor: {:.2} | Payoff ratio: {:.2}",
+                metrics.win_rate, metrics.expectancy, metrics.profit_factor, metrics.payoff_ratio
+            )
+            .unwrap();
+            writeln!(
+                &mut markdown,
+                "- Average winner: {:.2} | Average loser: {:.2}",
+                metrics.average_winner, metrics.average_loser
+            )
+            .unwrap();
+            writeln!(
+                &mut markdown,
+                "- Streaks: wins {} | losses {}",
+                metrics.max_win_streak, metrics.max_loss_streak
+            )
+            .unwrap();
+        }
+        Some(_) => {
+            writeln!(
+                &mut markdown,
+                "- No closed trades were stored for this run yet."
+            )
+            .unwrap();
+        }
+        None => {
+            writeln!(
+                &mut markdown,
+                "- Trade quality metrics were unavailable for this run."
+            )
+            .unwrap();
+        }
+    }
+
+    writeln!(&mut markdown).unwrap();
+    writeln!(&mut markdown, "## Walk-Forward Context").unwrap();
+    match walk_forward_peer {
+        Some(peer) => {
+            writeln!(
+                &mut markdown,
+                "- Peer run: {} ({})",
+                peer.name,
+                human_run_kind_label(&peer.run_kind)
+            )
+            .unwrap();
+            writeln!(
+                &mut markdown,
+                "- Peer net PnL: {:.2} | drawdown {:.2} | trades {} | signals {}",
+                peer.realized_pnl, peer.max_drawdown, peer.closed_trades, peer.generated_signals
+            )
+            .unwrap();
+            writeln!(
+                &mut markdown,
+                "- Train/validate net delta: {}",
+                format_signed(selected_run.realized_pnl - peer.realized_pnl)
+            )
+            .unwrap();
+        }
+        None => {
+            writeln!(
+                &mut markdown,
+                "- No walk-forward peer was found for this saved run."
+            )
+            .unwrap();
+        }
+    }
+
+    writeln!(&mut markdown).unwrap();
+    writeln!(&mut markdown, "## Comparison vs Previous Saved Run").unwrap();
+    match comparison_run {
+        Some(previous_run) => {
+            writeln!(&mut markdown, "- Baseline: {}", previous_run.name).unwrap();
+            writeln!(
+                &mut markdown,
+                "- Net PnL delta: {}",
+                format_signed(selected_run.realized_pnl - previous_run.realized_pnl)
+            )
+            .unwrap();
+            writeln!(
+                &mut markdown,
+                "- Drawdown delta: {}",
+                format_signed(selected_run.max_drawdown - previous_run.max_drawdown)
+            )
+            .unwrap();
+            writeln!(
+                &mut markdown,
+                "- Closed trades delta: {}",
+                format_signed_usize(selected_run.closed_trades, previous_run.closed_trades)
+            )
+            .unwrap();
+            writeln!(
+                &mut markdown,
+                "- Signals delta: {}",
+                format_signed_usize(selected_run.generated_signals, previous_run.generated_signals)
+            )
+            .unwrap();
+        }
+        None => {
+            writeln!(
+                &mut markdown,
+                "- No older saved run was available for comparison."
+            )
+            .unwrap();
+        }
+    }
+
+    writeln!(&mut markdown).unwrap();
+    writeln!(&mut markdown, "## Research Prompts").unwrap();
+    writeln!(
+        &mut markdown,
+        "- What chart events explain the net PnL result on this run?"
+    )
+    .unwrap();
+    writeln!(
+        &mut markdown,
+        "- Does the drawdown profile justify the delta versus the previous saved run?"
+    )
+    .unwrap();
+    writeln!(
+        &mut markdown,
+        "- What should change before promoting this setup to the next validation step?"
+    )
+    .unwrap();
+
+    markdown
+}
+
 fn load_run_trade_quality(
     repository: &SqliteRepository,
     run_name: &str,
@@ -425,4 +648,122 @@ fn sanitize_filename(raw: &str) -> String {
             }
         })
         .collect()
+}
+
+fn find_walk_forward_peer<'a>(
+    runs: &'a [StoredRunSummary],
+    selected_run: &StoredRunSummary,
+) -> Option<&'a StoredRunSummary> {
+    let run_group = selected_run.run_group.as_ref()?;
+    let run_rank = selected_run.run_rank?;
+
+    runs.iter().find(|run| {
+        run.name != selected_run.name
+            && run.run_group.as_ref() == Some(run_group)
+            && run.run_rank == Some(run_rank)
+    })
+}
+
+fn human_run_kind_label(run_kind: &str) -> &'static str {
+    match run_kind {
+        "optimization_candidate" => "optimization candidate",
+        "optimization_validation" => "optimization validation",
+        "backtest" => "backtest",
+        _ => "saved run",
+    }
+}
+
+fn format_signed(value: f64) -> String {
+    if value >= 0.0 { format!("+{value:.2}") } else { format!("{value:.2}") }
+}
+
+fn format_signed_usize(current: usize, previous: usize) -> String {
+    if current >= previous {
+        format!("+{}", current - previous)
+    } else {
+        format!("-{}", previous - current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_run_journal_markdown, find_walk_forward_peer};
+    use tradebot_backtest::TradeQualityMetrics;
+    use tradebot_storage::StoredRunSummary;
+
+    #[test]
+    fn journal_markdown_includes_baseline_and_walk_forward_context() {
+        let selected_run = stored_run("candidate", "optimization_validation", 250.0, 40.0, 14, 6);
+        let previous_run = stored_run("baseline", "backtest", 200.0, 55.0, 16, 3);
+        let walk_forward_peer =
+            stored_run("train-peer", "optimization_candidate", 180.0, 35.0, 12, 5);
+        let markdown = build_run_journal_markdown(
+            &selected_run,
+            Some(&previous_run),
+            Some(&walk_forward_peer),
+            Some(&TradeQualityMetrics {
+                win_rate: 60.0,
+                average_winner: 25.0,
+                average_loser: 11.5,
+                payoff_ratio: 2.2,
+                profit_factor: 1.8,
+                expectancy: 12.5,
+                max_win_streak: 3,
+                max_loss_streak: 1,
+            }),
+        );
+
+        assert!(markdown.contains("# Research Journal Snapshot: candidate"));
+        assert!(markdown.contains("## Walk-Forward Context"));
+        assert!(markdown.contains("Train/validate net delta: +70.00"));
+        assert!(markdown.contains("## Comparison vs Previous Saved Run"));
+        assert!(markdown.contains("Net PnL delta: +50.00"));
+        assert!(markdown.contains("## Research Prompts"));
+    }
+
+    #[test]
+    fn walk_forward_peer_matches_same_group_and_rank() {
+        let selected_run = stored_run("validate", "optimization_validation", 250.0, 40.0, 14, 6);
+        let peer = stored_run("train", "optimization_candidate", 180.0, 35.0, 12, 5);
+        let unrelated = StoredRunSummary {
+            name: "other".to_string(),
+            run_group: Some("wf-2".to_string()),
+            ..stored_run("other", "backtest", 10.0, 5.0, 2, 1)
+        };
+
+        let runs = vec![selected_run.clone(), peer.clone(), unrelated];
+        let matched = find_walk_forward_peer(&runs, &selected_run);
+
+        assert_eq!(matched.map(|run| run.name.as_str()), Some("train"));
+    }
+
+    fn stored_run(
+        name: &str,
+        run_kind: &str,
+        realized_pnl: f64,
+        max_drawdown: f64,
+        generated_signals: usize,
+        closed_trades: usize,
+    ) -> StoredRunSummary {
+        StoredRunSummary {
+            name: name.to_string(),
+            created_at: "2026-03-29T00:00:00Z".to_string(),
+            run_kind: run_kind.to_string(),
+            run_group: Some("wf-1".to_string()),
+            run_rank: Some(2),
+            strategy_name: "fair_value_gap".to_string(),
+            root: "MES".to_string(),
+            timeframe: "1m".to_string(),
+            start_at: "2026-03-09T14:00:00Z".to_string(),
+            end_at: "2026-03-09T15:00:00Z".to_string(),
+            processed_bars: 60,
+            realized_pnl,
+            gross_realized_pnl: realized_pnl + 12.0,
+            unrealized_pnl: 0.0,
+            commissions_paid: 2.0,
+            max_drawdown,
+            generated_signals,
+            closed_trades,
+        }
+    }
 }
