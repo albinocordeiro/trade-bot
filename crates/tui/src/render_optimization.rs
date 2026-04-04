@@ -1100,11 +1100,8 @@ mod tests {
             5,
         );
 
-        let rendered = lines
-            .into_iter()
-            .map(|line| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let rendered =
+            lines.into_iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
 
         assert!(rendered.contains("promotion-ready"));
         assert!(rendered.contains("decision priority"));

@@ -2481,11 +2481,12 @@ fn parse_usize(raw: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        OptimizationAction, OptimizationArchiveSort, OptimizationCandidate,
-        OptimizationCandidateBudget, OptimizationField, OptimizationGenerationPoint,
-        OptimizationMode, OptimizationObjective, OptimizationPanelFocus,
-        OptimizationSessionSnapshot, OptimizationSessionStatus, OptimizationSignalPreview,
-        OptimizationTradePreview, OptimizationWindow, StrategyOptimizationState,
+        OptimizationAction, OptimizationArchiveFilter, OptimizationArchiveSort,
+        OptimizationCandidate, OptimizationCandidateBudget, OptimizationField,
+        OptimizationGenerationPoint, OptimizationMode, OptimizationObjective,
+        OptimizationPanelFocus, OptimizationSessionSnapshot, OptimizationSessionStatus,
+        OptimizationSignalPreview, OptimizationTradePreview, OptimizationWindow,
+        StrategyOptimizationState,
     };
     use crate::strategy_form::ReplayStrategyConfig;
     use chrono::{TimeZone, Utc};
