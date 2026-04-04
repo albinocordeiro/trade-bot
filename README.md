@@ -42,7 +42,7 @@ The interactive TUI currently provides these views:
   Strategy + Replay
 - `Settings`: edit replay simulation settings such as initial balance, order size, stop loss, and take profit
 - `Signal Feed`: inspect the stored operator snapshot and recent signal cards
-- `Paper Trading`: inspect stored paper sessions and stop a selected session
+- `Paper Trading`: inspect stored paper sessions, recent paper telemetry, and launch or stop the current paper runtime loop
 
 Replay behavior today:
 
@@ -59,6 +59,18 @@ The optimization tab now drives the current in-app optimizer workflow. It can sc
 inside entered ranges, run the current validation/test flow, persist optimizer state, and push a
 selected candidate back into Strategy + Replay. It is still an operator-facing workflow rather than
 a separate batch optimization service.
+
+Paper-trading operator workflow today:
+
+- create a paper session from `Leaderboard` with `p`
+- switch to `Paper Trading`, press `s` to start the selected session, and use `r` to refresh the
+  latest account snapshot, recent bars, and runtime events
+- press `a` to launch the same CLI-backed `paper run` polling loop from the TUI, or run
+  `tradebot paper run --session-id <id>` manually in another terminal
+- press `x` to stop the selected session
+
+The autonomous polling implementation still lives in the CLI `paper run` path; the TUI only
+surfaces and launches that existing runtime.
 
 Current workflow-first optimizer review behavior:
 
@@ -208,7 +220,12 @@ cargo run -p tradebot-app -- --config tradebot.toml paper status --session-id <i
 cargo run -p tradebot-app -- --config tradebot.toml paper bars --session-id <id> --timeframe one-minute --limit 20
 cargo run -p tradebot-app -- --config tradebot.toml paper order --session-id <id> --side buy --quantity 1
 cargo run -p tradebot-app -- --config tradebot.toml paper run --session-id <id> --poll-seconds 5
+cargo run -p tradebot-app -- --config tradebot.toml paper stop --session-id <id>
 ```
+
+You can run the same start/monitor flow from the TUI: create the session from `Leaderboard`, switch
+to `Paper Trading`, press `s` to load the session context, `r` to refresh the latest telemetry, and
+`a` to launch the same CLI `paper run` loop without introducing a second polling implementation.
 
 Run the workspace tests without `just`:
 

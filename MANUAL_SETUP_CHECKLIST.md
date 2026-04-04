@@ -92,9 +92,11 @@ cargo run -p tradebot-app -- --database /tmp/tradebot.sqlite demo
 - [ ] Copy the `[ibkr]` section from [`tradebot.toml.example`](tradebot.toml.example) into `tradebot.toml`.
 - [ ] Set `[paper_trading] default_provider = "ibkr"` and `default_environment = "paper"` if IBKR is your default path.
 - [ ] Run `paper start` for a stored session and confirm the account snapshot loads.
+- [ ] Open the TUI `Paper Trading` tab, refresh the selected session, and confirm the account snapshot plus recent event trail load there too.
 - [ ] Run `paper bars` and confirm IBKR market data returns real bars for the selected root.
 - [ ] Run `paper order` once with a small paper quantity before relying on the autonomous runtime.
 - [ ] Start `paper run` only after confirming the IBKR paper account is flat for the selected root.
+- [ ] If you launch the runtime from the TUI with `a`, treat it as the same `paper run` loop rather than a separate polling path.
 
 ## Operating Assumptions
 
