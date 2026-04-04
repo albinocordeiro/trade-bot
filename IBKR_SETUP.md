@@ -102,6 +102,9 @@ cargo run -p tradebot-app -- --config tradebot.toml paper start --session-id <id
 cargo run -p tradebot-app -- --config tradebot.toml paper status --session-id <id>
 ```
 
+If you already have the TUI open, switch to the `Paper Trading` tab after `paper start`, select the
+same session, and press `r` to confirm the account snapshot and event trail load there too.
+
 3. Verify market data:
 
 ```bash
@@ -133,6 +136,10 @@ cargo run -p tradebot-app -- \
   --session-id <id> \
   --poll-seconds 5
 ```
+
+The `Paper Trading` tab can also launch the same runtime loop with `a` after the session is
+started. That key still shells out to the existing CLI `paper run` path, so there is only one
+polling implementation to reason about.
 
 ## Runtime limits you should know before using it
 
@@ -166,6 +173,12 @@ If `paper run` refuses to start:
 
 - the app likely detected an existing open broker position for that root
 - flatten the IBKR paper account first, then restart the runtime
+
+If the `Paper Trading` tab is not showing fresh telemetry:
+
+- press `r` to refresh after `paper start` succeeds
+- confirm `paper status --session-id <id>` still reports the expected session state
+- confirm `paper bars --session-id <id> --timeframe one-minute --limit 20` returns recent bars
 
 ## Sources
 
