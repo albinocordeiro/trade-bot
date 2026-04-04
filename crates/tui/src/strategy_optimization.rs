@@ -8,7 +8,7 @@ use tradebot_strategy_sdk::{
     OpeningBoxRejectionConfig,
 };
 
-use crate::strategy_form::ReplayStrategyConfig;
+use crate::{strategy_form::ReplayStrategyConfig, strategy_trade_management};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum OptimizationMode {
@@ -638,6 +638,40 @@ impl AppliedReplayFocus {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OptimizationArchiveSort {
+    DecisionPriority,
+    ValidationScore,
+    TestObjective,
+    Stability,
+    ValidationTrades,
+}
+
+impl OptimizationArchiveSort {
+    const ALL: [OptimizationArchiveSort; 5] = [
+        OptimizationArchiveSort::DecisionPriority,
+        OptimizationArchiveSort::ValidationScore,
+        OptimizationArchiveSort::TestObjective,
+        OptimizationArchiveSort::Stability,
+        OptimizationArchiveSort::ValidationTrades,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::DecisionPriority => "decision priority",
+            Self::ValidationScore => "validation score",
+            Self::TestObjective => "held-out test objective",
+            Self::Stability => "stability",
+            Self::ValidationTrades => "validation trades",
+        }
+    }
+
+    fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|candidate| *candidate == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OptimizationField {
     Mode,
     Objective,
@@ -870,7 +904,7 @@ pub(crate) enum OptimizationAction {
     Redraw,
     StartOrResume(OptimizationSearchSpace),
     PauseOptimization,
-    ApplyOptimizedConfig(ReplayStrategyConfig),
+    ApplyOptimizedCandidate(OptimizationCandidate),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -944,6 +978,8 @@ pub(crate) struct StrategyOptimizationState {
     optimizer_session: Option<OptimizationSessionSnapshot>,
     applied_candidate: Option<OptimizationCandidate>,
     applied_replay_focus: AppliedReplayFocus,
+    archive_sort: OptimizationArchiveSort,
+    selected_archive_index: usize,
     session_scroll_offset: usize,
     archive_scroll_offset: usize,
     incumbent_scroll_offset: usize,
@@ -1027,6 +1063,8 @@ impl StrategyOptimizationState {
             optimizer_session: None,
             applied_candidate: None,
             applied_replay_focus: AppliedReplayFocus::Test,
+            archive_sort: OptimizationArchiveSort::DecisionPriority,
+            selected_archive_index: 0,
             session_scroll_offset: 0,
             archive_scroll_offset: 0,
             incumbent_scroll_offset: 0,
@@ -1093,6 +1131,20 @@ impl StrategyOptimizationState {
             .unwrap_or(&[])
     }
 
+    pub(crate) fn sorted_candidates(&self) -> Vec<&OptimizationCandidate> {
+        let mut candidates = self.optimized_candidates().iter().collect::<Vec<_>>();
+        candidates.sort_by(|left, right| self.compare_candidates(left, right));
+        candidates
+    }
+
+    pub(crate) fn selected_archive_index(&self) -> usize {
+        self.selected_archive_index
+    }
+
+    pub(crate) fn selected_candidate(&self) -> Option<&OptimizationCandidate> {
+        self.sorted_candidates().get(self.selected_archive_index).copied()
+    }
+
     pub(crate) fn incumbent_candidate(&self) -> Option<&OptimizationCandidate> {
         self.optimizer_session.as_ref().and_then(|session| session.incumbent.as_ref())
     }
@@ -1133,6 +1185,10 @@ impl StrategyOptimizationState {
 
     pub(crate) fn applied_replay_focus(&self) -> AppliedReplayFocus {
         self.applied_replay_focus
+    }
+
+    pub(crate) fn archive_sort(&self) -> OptimizationArchiveSort {
+        self.archive_sort
     }
 
     pub(crate) fn active_replay_window(&self) -> Option<&OptimizationWindow> {
@@ -1201,18 +1257,23 @@ impl StrategyOptimizationState {
         self.status_message = None;
         self.optimizer_session = Some(snapshot);
         self.reset_panel_scroll();
+        self.set_selected_archive_index(
+            self.selected_archive_index.min(self.optimized_candidates().len().saturating_sub(1)),
+        );
     }
 
     pub(crate) fn set_error(&mut self, error: impl Into<String>) {
         self.status_message = Some(error.into());
     }
 
-    pub(crate) fn apply_incumbent_config(&mut self, config: ReplayStrategyConfig) {
-        self.applied_candidate = self.incumbent_candidate().cloned();
+    pub(crate) fn apply_optimized_candidate(&mut self, candidate: OptimizationCandidate) {
+        let config = candidate.config;
+        self.applied_candidate = Some(candidate);
         self.applied_replay_focus = AppliedReplayFocus::Test;
         self.load_strategy_defaults(config);
-        self.status_message =
-            Some("Loaded the current incumbent into Strategy and reset replay.".to_string());
+        self.status_message = Some(
+            "Loaded the selected optimized candidate into Strategy and reset replay.".to_string(),
+        );
     }
 
     pub(crate) fn replace_strategy(&mut self, config: ReplayStrategyConfig) {
@@ -1294,9 +1355,17 @@ impl StrategyOptimizationState {
                     OptimizationAction::StartOrResume(self.search_space())
                 }
             }
+            KeyCode::Char('o') => {
+                self.archive_sort = self.archive_sort.next();
+                self.status_message =
+                    Some(format!("Archive sort changed to {}.", self.archive_sort.label()));
+                OptimizationAction::Redraw
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.focused_panel == OptimizationPanelFocus::Form {
                     self.selected_field = self.previous_visible_field();
+                } else if self.focused_panel == OptimizationPanelFocus::Archive {
+                    self.move_archive_selection_up(1);
                 } else {
                     self.scroll_focused_panel_up(1);
                 }
@@ -1305,6 +1374,8 @@ impl StrategyOptimizationState {
             KeyCode::Down | KeyCode::Char('j') => {
                 if self.focused_panel == OptimizationPanelFocus::Form {
                     self.selected_field = self.next_visible_field();
+                } else if self.focused_panel == OptimizationPanelFocus::Archive {
+                    self.move_archive_selection_down(1);
                 } else {
                     self.scroll_focused_panel_down(1);
                 }
@@ -1313,6 +1384,8 @@ impl StrategyOptimizationState {
             KeyCode::PageUp => {
                 if self.focused_panel == OptimizationPanelFocus::Form {
                     self.selected_field = self.previous_visible_field();
+                } else if self.focused_panel == OptimizationPanelFocus::Archive {
+                    self.move_archive_selection_up(5);
                 } else {
                     self.scroll_focused_panel_up(8);
                 }
@@ -1321,6 +1394,8 @@ impl StrategyOptimizationState {
             KeyCode::PageDown => {
                 if self.focused_panel == OptimizationPanelFocus::Form {
                     self.selected_field = self.next_visible_field();
+                } else if self.focused_panel == OptimizationPanelFocus::Archive {
+                    self.move_archive_selection_down(5);
                 } else {
                     self.scroll_focused_panel_down(8);
                 }
@@ -1401,14 +1476,29 @@ impl StrategyOptimizationState {
                 OptimizationAction::Redraw
             }
             KeyCode::Enter | KeyCode::Char('e') => {
-                if self.selected_field == OptimizationField::OptimizeButton {
+                if self.focused_panel == OptimizationPanelFocus::Archive {
+                    let Some(candidate) = self.selected_candidate().cloned() else {
+                        self.status_message =
+                            Some("No optimized candidate is available to replay yet.".to_string());
+                        return OptimizationAction::Redraw;
+                    };
+                    if self.is_running() {
+                        self.status_message = Some(
+                            "Pause the optimizer before replaying the selected archive candidate."
+                                .to_string(),
+                        );
+                        OptimizationAction::Redraw
+                    } else {
+                        OptimizationAction::ApplyOptimizedCandidate(candidate)
+                    }
+                } else if self.selected_field == OptimizationField::OptimizeButton {
                     self.status_message = Some(format!(
                         "Starting '{}' evolutionary search. Press s to pause and replay the incumbent.",
                         self.mode.label()
                     ));
                     OptimizationAction::StartOrResume(self.search_space())
                 } else if self.selected_field == OptimizationField::ReplayIncumbentButton {
-                    let Some(candidate) = self.incumbent_candidate() else {
+                    let Some(candidate) = self.incumbent_candidate().cloned() else {
                         self.status_message =
                             Some("No incumbent is available to replay yet.".to_string());
                         return OptimizationAction::Redraw;
@@ -1420,7 +1510,7 @@ impl StrategyOptimizationState {
                         );
                         OptimizationAction::Redraw
                     } else {
-                        OptimizationAction::ApplyOptimizedConfig(candidate.config)
+                        OptimizationAction::ApplyOptimizedCandidate(candidate)
                     }
                 } else if self.selected_field == OptimizationField::Mode {
                     self.mode = self.mode.next();
@@ -1452,7 +1542,7 @@ impl StrategyOptimizationState {
                         Some("Changed minimum validation trade count.".to_string());
                     OptimizationAction::Redraw
                 } else if self.selected_field == OptimizationField::ReplayIncumbentButton {
-                    let Some(candidate) = self.incumbent_candidate() else {
+                    let Some(candidate) = self.incumbent_candidate().cloned() else {
                         self.status_message =
                             Some("No incumbent is available to replay yet.".to_string());
                         return OptimizationAction::Redraw;
@@ -1464,7 +1554,7 @@ impl StrategyOptimizationState {
                         );
                         OptimizationAction::Redraw
                     } else {
-                        OptimizationAction::ApplyOptimizedConfig(candidate.config)
+                        OptimizationAction::ApplyOptimizedCandidate(candidate)
                     }
                 } else {
                     self.edit_buffer = Some(String::new());
@@ -1506,6 +1596,127 @@ impl StrategyOptimizationState {
         self.session_scroll_offset = 0;
         self.archive_scroll_offset = 0;
         self.incumbent_scroll_offset = 0;
+    }
+
+    fn set_selected_archive_index(&mut self, index: usize) {
+        let max_index = self.optimized_candidates().len().saturating_sub(1);
+        self.selected_archive_index = index.min(max_index);
+        self.archive_scroll_offset = self.selected_archive_index.saturating_mul(5);
+    }
+
+    fn move_archive_selection_up(&mut self, amount: usize) {
+        self.set_selected_archive_index(self.selected_archive_index.saturating_sub(amount));
+    }
+
+    fn move_archive_selection_down(&mut self, amount: usize) {
+        self.set_selected_archive_index(self.selected_archive_index.saturating_add(amount));
+    }
+
+    fn compare_candidates(
+        &self,
+        left: &OptimizationCandidate,
+        right: &OptimizationCandidate,
+    ) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+
+        match self.archive_sort {
+            OptimizationArchiveSort::DecisionPriority => self
+                .decision_priority_tuple(right)
+                .cmp(&self.decision_priority_tuple(left))
+                .then_with(|| {
+                    right
+                        .validation_score
+                        .partial_cmp(&left.validation_score)
+                        .unwrap_or(Ordering::Equal)
+                }),
+            OptimizationArchiveSort::ValidationScore => right
+                .validation_score
+                .partial_cmp(&left.validation_score)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| {
+                    right
+                        .validation_objective_value
+                        .partial_cmp(&left.validation_objective_value)
+                        .unwrap_or(Ordering::Equal)
+                }),
+            OptimizationArchiveSort::TestObjective => right
+                .test_objective_value
+                .partial_cmp(&left.test_objective_value)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| {
+                    right
+                        .validation_score
+                        .partial_cmp(&left.validation_score)
+                        .unwrap_or(Ordering::Equal)
+                }),
+            OptimizationArchiveSort::Stability => right
+                .validation_stability_score
+                .partial_cmp(&left.validation_stability_score)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| {
+                    right.validation_supporting_slices.cmp(&left.validation_supporting_slices)
+                })
+                .then_with(|| {
+                    right
+                        .validation_score
+                        .partial_cmp(&left.validation_score)
+                        .unwrap_or(Ordering::Equal)
+                }),
+            OptimizationArchiveSort::ValidationTrades => {
+                right.validation_closed_trades.cmp(&left.validation_closed_trades).then_with(|| {
+                    right
+                        .validation_score
+                        .partial_cmp(&left.validation_score)
+                        .unwrap_or(Ordering::Equal)
+                })
+            }
+        }
+    }
+
+    fn decision_priority_tuple(&self, candidate: &OptimizationCandidate) -> (u8, usize, bool, i64) {
+        let trade_management = strategy_trade_management(candidate.config);
+        let exit_ratio = trade_management.reward_multiple();
+        let valid_exit_geometry =
+            trade_management.stop_loss_points > f64::EPSILON && exit_ratio > f64::EPSILON;
+        let promotion_ready = candidate.validation_trade_floor_met
+            && candidate.validation_stability_score >= 55.0
+            && candidate.validation_realized_pnl > 0.0
+            && candidate.validation_closed_trades > 0
+            && candidate.validation_profit_factor > 1.0
+            && candidate.validation_expectancy > 0.0
+            && candidate.test_closed_trades > 0
+            && candidate.test_realized_pnl > 0.0
+            && candidate.test_profit_factor > 1.0
+            && candidate.test_expectancy > 0.0
+            && valid_exit_geometry
+            && (0.75..=5.0).contains(&exit_ratio);
+        let thin_evidence =
+            !candidate.validation_trade_floor_met || candidate.test_closed_trades == 0;
+        let unstable = candidate.validation_stability_score < 55.0;
+        let held_out_failure = candidate.test_realized_pnl <= 0.0
+            || candidate.test_profit_factor <= 1.0
+            || candidate.test_expectancy <= 0.0;
+
+        let bucket = if !valid_exit_geometry {
+            0
+        } else if promotion_ready {
+            4
+        } else if thin_evidence {
+            1
+        } else if unstable {
+            2
+        } else if held_out_failure {
+            1
+        } else {
+            3
+        };
+
+        (
+            bucket,
+            candidate.validation_closed_trades,
+            promotion_ready,
+            (candidate.validation_score * 100.0) as i64,
+        )
     }
 
     fn scroll_focused_panel_up(&mut self, amount: usize) {
@@ -2129,11 +2340,11 @@ fn parse_usize(raw: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        OptimizationAction, OptimizationCandidate, OptimizationCandidateBudget, OptimizationField,
-        OptimizationGenerationPoint, OptimizationMode, OptimizationObjective,
-        OptimizationPanelFocus, OptimizationSessionSnapshot, OptimizationSessionStatus,
-        OptimizationSignalPreview, OptimizationTradePreview, OptimizationWindow,
-        StrategyOptimizationState,
+        OptimizationAction, OptimizationArchiveSort, OptimizationCandidate,
+        OptimizationCandidateBudget, OptimizationField, OptimizationGenerationPoint,
+        OptimizationMode, OptimizationObjective, OptimizationPanelFocus,
+        OptimizationSessionSnapshot, OptimizationSessionStatus, OptimizationSignalPreview,
+        OptimizationTradePreview, OptimizationWindow, StrategyOptimizationState,
     };
     use crate::strategy_form::ReplayStrategyConfig;
     use chrono::{TimeZone, Utc};
@@ -2200,15 +2411,15 @@ mod tests {
         state.selected_field = OptimizationField::ReplayIncumbentButton;
 
         match state.handle_key(KeyCode::Enter) {
-            OptimizationAction::ApplyOptimizedConfig(config) => {
-                match config {
+            OptimizationAction::ApplyOptimizedCandidate(candidate) => {
+                match candidate.config {
                     ReplayStrategyConfig::FairValueGap(config) => {
                         assert_eq!(config.min_gap_points, 3.5);
                         assert_eq!(config.entry_model, FairValueGapEntryModel::InverseRetest);
                     }
                     _ => panic!("expected fair value gap candidate"),
                 }
-                state.apply_incumbent_config(config);
+                state.apply_optimized_candidate(candidate);
                 assert!(state.applied_candidate().is_some());
             }
             other => panic!("unexpected action: {other:?}"),
@@ -2223,11 +2434,11 @@ mod tests {
         state.load_optimizer_session(sample_session(OptimizationSessionStatus::Paused));
 
         state.selected_field = OptimizationField::ReplayIncumbentButton;
-        let config = match state.handle_key(KeyCode::Enter) {
-            OptimizationAction::ApplyOptimizedConfig(config) => config,
+        let candidate = match state.handle_key(KeyCode::Enter) {
+            OptimizationAction::ApplyOptimizedCandidate(candidate) => candidate,
             other => panic!("unexpected action: {other:?}"),
         };
-        state.apply_incumbent_config(config);
+        state.apply_optimized_candidate(candidate);
         assert_eq!(state.applied_replay_focus().label(), "test");
         assert_eq!(state.active_replay_window().map(|window| window.label.as_str()), Some("test"));
 
@@ -2245,6 +2456,40 @@ mod tests {
         assert!(state.toggle_applied_replay_focus());
         assert_eq!(state.applied_replay_focus().label(), "test");
         assert_eq!(state.active_replay_window().map(|window| window.label.as_str()), Some("test"));
+    }
+
+    #[test]
+    fn archive_focus_moves_selection_and_replays_selected_candidate() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+        let mut session = sample_session(OptimizationSessionStatus::Paused);
+        let candidate_a = session.elite_candidates[0].clone();
+        let mut candidate_b = candidate_a.clone();
+        if let ReplayStrategyConfig::FairValueGap(mut cfg) = candidate_b.config {
+            cfg.min_gap_points = 6.0;
+            cfg.entry_model = FairValueGapEntryModel::StandardRetest;
+            candidate_b.config = ReplayStrategyConfig::FairValueGap(cfg);
+        }
+        candidate_b.validation_score = 50.0;
+        session.elite_candidates = vec![candidate_a, candidate_b];
+        state.load_optimizer_session(session);
+        state.focused_panel = OptimizationPanelFocus::Archive;
+
+        assert_eq!(state.selected_archive_index(), 0);
+        assert!(matches!(state.handle_key(KeyCode::Down), OptimizationAction::Redraw));
+        assert_eq!(state.selected_archive_index(), 1);
+
+        match state.handle_key(KeyCode::Enter) {
+            OptimizationAction::ApplyOptimizedCandidate(candidate) => match candidate.config {
+                ReplayStrategyConfig::FairValueGap(config) => {
+                    assert_eq!(config.min_gap_points, 3.5);
+                    assert_eq!(config.entry_model, FairValueGapEntryModel::InverseRetest);
+                }
+                _ => panic!("expected fair value gap candidate"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 
     #[test]
@@ -2296,6 +2541,61 @@ mod tests {
 
         state.handle_key(KeyCode::Left);
         assert_eq!(state.search_space().candidate_budget, OptimizationCandidateBudget::Thousand);
+    }
+
+    #[test]
+    fn archive_sort_cycles_with_o_and_reorders_candidates() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+        let mut session = sample_session(OptimizationSessionStatus::Paused);
+        let mut candidate_a = session.elite_candidates[0].clone();
+        let mut candidate_b = candidate_a.clone();
+        candidate_a.validation_score = 5.0;
+        candidate_a.test_objective_value = 30.0;
+        candidate_a.validation_stability_score = 20.0;
+        candidate_a.validation_closed_trades = 3;
+        candidate_a.validation_trade_floor_met = false;
+        candidate_a.test_closed_trades = 0;
+        if let ReplayStrategyConfig::FairValueGap(mut cfg) = candidate_a.config {
+            cfg.min_gap_points = 1.0;
+            candidate_a.config = ReplayStrategyConfig::FairValueGap(cfg);
+        }
+
+        candidate_b.validation_score = 20.0;
+        candidate_b.test_objective_value = 10.0;
+        candidate_b.validation_stability_score = 90.0;
+        candidate_b.validation_closed_trades = 9;
+        candidate_b.validation_trade_floor_met = true;
+        candidate_b.test_closed_trades = 8;
+        candidate_b.test_realized_pnl = 5.0;
+        if let ReplayStrategyConfig::FairValueGap(mut cfg) = candidate_b.config {
+            cfg.min_gap_points = 2.0;
+            candidate_b.config = ReplayStrategyConfig::FairValueGap(cfg);
+        }
+
+        session.elite_candidates = vec![candidate_a, candidate_b];
+        state.load_optimizer_session(session);
+
+        assert_eq!(state.archive_sort(), OptimizationArchiveSort::DecisionPriority);
+        let first_default = state
+            .sorted_candidates()
+            .first()
+            .map(|candidate| candidate.validation_score)
+            .unwrap_or_default();
+        assert_eq!(first_default, 20.0);
+
+        assert!(matches!(state.handle_key(KeyCode::Char('o')), OptimizationAction::Redraw));
+        assert_eq!(state.archive_sort(), OptimizationArchiveSort::ValidationScore);
+
+        assert!(matches!(state.handle_key(KeyCode::Char('o')), OptimizationAction::Redraw));
+        assert_eq!(state.archive_sort(), OptimizationArchiveSort::TestObjective);
+        let first_test = state
+            .sorted_candidates()
+            .first()
+            .map(|candidate| candidate.test_objective_value)
+            .unwrap_or_default();
+        assert_eq!(first_test, 30.0);
     }
 
     #[test]

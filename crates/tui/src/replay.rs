@@ -539,9 +539,10 @@ where
                             }
                             continue;
                         }
-                        OptimizationAction::ApplyOptimizedConfig(config) => {
+                        OptimizationAction::ApplyOptimizedCandidate(candidate) => {
                             let previous_config = strategy_form.strategy_config();
-                            optimization_form.apply_incumbent_config(config);
+                            let config = candidate.config;
+                            optimization_form.apply_optimized_candidate(candidate);
                             let replay_window = optimization_form.active_replay_window().cloned();
                             strategy_form.replace_config(config);
                             let current = strategy_form.strategy_config();

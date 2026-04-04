@@ -32,9 +32,6 @@ use tradebot_engine::PropRuleGuard;
 use tradebot_storage::OperatorSnapshot;
 use tradebot_strategy_sdk::{Strategy, StrategyOverlaySnapshot};
 
-#[cfg(test)]
-use crate::render_support::replay_compare_summary;
-
 pub(crate) fn draw_tui<S, G>(
     frame: &mut ratatui::Frame<'_>,
     replay: &BacktestReplay<S, G>,

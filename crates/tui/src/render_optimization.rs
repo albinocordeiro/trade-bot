@@ -98,14 +98,20 @@ pub(crate) fn draw_strategy_optimization_body(
     let mut candidate_lines = validation_first_candidate_intro_lines(
         optimization_form.mode(),
         optimization_form.objective().label(),
+        optimization_form.archive_sort().label(),
     );
     candidate_lines.extend(
         optimization_form
-            .optimized_candidates()
+            .sorted_candidates()
             .iter()
             .enumerate()
             .flat_map(|(index, candidate)| {
-                ranked_candidate_lines(index, candidate, index == 0, optimization_form.mode())
+                ranked_candidate_lines(
+                    index,
+                    candidate,
+                    index == optimization_form.selected_archive_index(),
+                    optimization_form.mode(),
+                )
             })
             .collect::<Vec<_>>(),
     );
@@ -124,15 +130,15 @@ pub(crate) fn draw_strategy_optimization_body(
     draw_scrollable_text_panel(
         frame,
         bottom[1],
-        "Current Incumbent",
+        "Selected Candidate",
         selected_candidate_detail_lines(
             optimization_form.objective().label(),
             optimization_form.mode(),
             optimization_form.optimization_window_label(),
             optimization_form.validation_window_label(),
             optimization_form.test_window_label(),
-            0,
-            optimization_form.incumbent_candidate(),
+            optimization_form.selected_archive_index(),
+            optimization_form.selected_candidate(),
         ),
         optimization_form.panel_scroll_offset(OptimizationPanelFocus::Incumbent),
         optimization_form.focused_panel() == OptimizationPanelFocus::Incumbent,
@@ -148,11 +154,13 @@ fn ranked_candidate_lines(
     let actionable_signals = candidate.generated_signals.saturating_sub(candidate.blocked_signals);
     let prefix = if selected { "> " } else { "  " };
     let instability = candidate_instability_label(candidate, optimization_mode);
+    let status = candidate_status_label(candidate);
     let validation_delta = candidate.validation_score - candidate.score;
     let (summary, secondary, tertiary, quaternary) = match optimization_mode {
         OptimizationMode::StrategyOnly => (
             format!(
-                "{prefix}validation rank #{rank} | validation score {validation:.2} | validation objective {validation_objective:.2} | training objective {training_objective:.2}",
+                "{prefix}[{status}] validation rank #{rank} | validation score {validation:.2} | validation objective {validation_objective:.2} | training objective {training_objective:.2}",
+                status = status,
                 rank = index + 1,
                 validation = candidate.validation_score,
                 validation_objective = candidate.validation_objective_value,
@@ -175,7 +183,8 @@ fn ranked_candidate_lines(
         ),
         OptimizationMode::ExecutionAware => (
             format!(
-                "{prefix}validation rank #{rank} | validation score {validation:.2} | validation objective {validation_objective:.2} | training objective {training_objective:.2}",
+                "{prefix}[{status}] validation rank #{rank} | validation score {validation:.2} | validation objective {validation_objective:.2} | training objective {training_objective:.2}",
+                status = status,
                 rank = index + 1,
                 validation = candidate.validation_score,
                 validation_objective = candidate.validation_objective_value,
@@ -284,6 +293,10 @@ fn optimizer_session_lines(optimization_form: &StrategyOptimizationState) -> Vec
         Line::from(format!(
             "Generation completion: {:.0}%",
             progress_ratio.clamp(0.0, 1.0) * 100.0
+        )),
+        Line::from(format!(
+            "Archive sort: {} (press o to cycle ranking views)",
+            optimization_form.archive_sort().label()
         )),
         Line::from(incumbent_summary).style(Style::default().fg(Color::Yellow).bold()),
         Line::from(session.latest_status.clone()),
@@ -407,30 +420,24 @@ fn selected_candidate_detail_lines(
 ) -> Vec<Line<'static>> {
     let Some(candidate) = candidate else {
         return vec![Line::from(
-            "No incumbent is available yet. Start the optimizer and wait for the first validated survivor.",
+            "No optimized candidate is available yet. Start the optimizer and wait for the first validated survivor.",
         )];
     };
     let actionable_signals = candidate.generated_signals.saturating_sub(candidate.blocked_signals);
     let instability_label = candidate_instability_label(candidate, optimization_mode);
-    let promotion_status = if candidate_promotion_ready(candidate) {
-        Line::from(
-            "Promotion status: ready for replay/live review. Validation and test both cleared the current health checks.",
-        )
-        .style(Style::default().fg(Color::Green).bold())
-    } else {
-        Line::from(
-            "Promotion status: not ready. The archive can still show this candidate, but the health guardrails did not all clear yet.",
-        )
-        .style(Style::default().fg(Color::LightRed).bold())
-    };
+    let candidate_status = candidate_status_label(candidate);
+    let promotion_status =
+        Line::from(format!("Status: {candidate_status}")).style(candidate_status_style(candidate));
+    let next_action =
+        Line::from(next_action_copy(candidate)).style(Style::default().fg(Color::Cyan));
 
     let mut lines = vec![
         Line::from(
-            "This pane explains why the current incumbent is leading the validation-first archive.",
+            "This pane explains why the selected candidate deserves replay, rejection, or paper-trading follow-up.",
         )
         .style(Style::default().fg(Color::Cyan)),
         Line::from(
-            "Validation rank is the incumbent's position inside the elite archive after holdout scoring and health filtering. Training rank is shown separately to help spot overfitting.",
+            "Validation rank is this candidate's position inside the elite archive after holdout scoring and health filtering. Training rank is shown separately to help spot overfitting.",
         ),
         Line::from("Abbreviations: PnL = profit and loss, PF = profit factor, EXP = expectancy (average net PnL per trade)."),
         Line::from(""),
@@ -446,6 +453,25 @@ fn selected_candidate_detail_lines(
         Line::from(format!("Validation window: {validation_window_label}")),
         Line::from(format!("Test window: {test_window_label}")),
         Line::from(""),
+        promotion_status.clone(),
+        next_action,
+        Line::from(
+            "Action rail: focus Archive with ] | j/k choose candidate | Enter replay selected | o cycle archive sort.",
+        )
+        .style(Style::default().fg(Color::Yellow)),
+        Line::from(
+            "Promotion rail: after replay confirms the chart, open Leaderboard and press p to create a paper session from a saved result.",
+        )
+        .style(Style::default().fg(Color::Green)),
+        Line::from(format!(
+            "Decision scorecard: validation {:.2} | test {:.2} | stability {:.0}% | trades {} validation / {} test",
+            candidate.validation_score,
+            candidate.test_objective_value,
+            candidate.validation_stability_score,
+            candidate.validation_closed_trades,
+            candidate.test_closed_trades
+        ))
+        .style(Style::default().bold()),
         Line::from(validation_ranking_rule(optimization_mode)).style(Style::default().bold()),
         Line::from(match optimization_mode {
             OptimizationMode::StrategyOnly =>
@@ -501,7 +527,14 @@ fn selected_candidate_detail_lines(
         .into_iter()
         .map(|line| Line::from(format!("Config: {line}")))
         .collect::<Vec<_>>();
-    config_lines.push(promotion_status.clone());
+    config_lines.push(Line::from(format!(
+        "Config summary: stop/target geometry {}",
+        if candidate_exit_ratio(candidate).is_some() {
+            "within tracked bounds"
+        } else {
+            "needs attention"
+        }
+    )));
     config_lines.push(Line::from(""));
     lines.splice(4..4, config_lines);
 
@@ -685,10 +718,15 @@ fn selected_candidate_detail_lines(
 fn validation_first_candidate_intro_lines(
     optimization_mode: OptimizationMode,
     objective_label: &str,
+    archive_sort_label: &str,
 ) -> Vec<Line<'static>> {
     vec![
         Line::from("These candidates are ranked on validation data, not training data.")
             .style(Style::default().fg(Color::Cyan)),
+        Line::from(format!("Current archive sort: {archive_sort_label} (press o to cycle).")),
+        Line::from(
+            "Focus Archive with ] and use j/k to move the highlighted candidate before pressing Enter to replay it.",
+        ),
         Line::from(
             "Left-list order = final validation score, highest first. Training rank is shown only as context.",
         ),
@@ -768,6 +806,56 @@ fn candidate_instability_label(
                 "Stable: validation trade outcomes stayed reasonably consistent across slices."
                     .to_string()
             }
+        }
+    }
+}
+
+fn candidate_status_label(candidate: &OptimizationCandidate) -> &'static str {
+    if candidate_exit_ratio(candidate).is_none() {
+        "invalid-exit-geometry"
+    } else if candidate_promotion_ready(candidate) {
+        "promotion-ready"
+    } else if !candidate.validation_trade_floor_met || candidate.test_closed_trades == 0 {
+        "thin-evidence"
+    } else if candidate.validation_stability_score < MIN_PROMOTION_STABILITY_SCORE {
+        "unstable"
+    } else if candidate.test_realized_pnl <= 0.0
+        || candidate.test_profit_factor <= 1.0
+        || candidate.test_expectancy <= 0.0
+    {
+        "fails-held-out-test"
+    } else {
+        "needs-review"
+    }
+}
+
+fn candidate_status_style(candidate: &OptimizationCandidate) -> Style {
+    match candidate_status_label(candidate) {
+        "promotion-ready" => Style::default().fg(Color::Green).bold(),
+        "needs-review" => Style::default().fg(Color::Yellow).bold(),
+        _ => Style::default().fg(Color::LightRed).bold(),
+    }
+}
+
+fn next_action_copy(candidate: &OptimizationCandidate) -> String {
+    match candidate_status_label(candidate) {
+        "promotion-ready" => {
+            "Next action: replay the held-out test window, then create a paper session if the chart still looks clean.".to_string()
+        }
+        "thin-evidence" => {
+            "Next action: do not promote yet — this candidate needs more validation trades or a broader evaluation window.".to_string()
+        }
+        "unstable" => {
+            "Next action: compare validation slices and reject promotion until stability improves.".to_string()
+        }
+        "fails-held-out-test" => {
+            "Next action: replay for diagnosis, but reject paper promotion until the held-out test improves.".to_string()
+        }
+        "invalid-exit-geometry" => {
+            "Next action: fix stop/target geometry before trusting or promoting this candidate.".to_string()
+        }
+        _ => {
+            "Next action: replay and compare this candidate before deciding whether it deserves paper promotion.".to_string()
         }
     }
 }
@@ -945,8 +1033,13 @@ fn validation_guardrail_lines(candidate: &OptimizationCandidate) -> Vec<Line<'st
 
 #[cfg(test)]
 mod tests {
-    use super::{sparkline_points, validation_ranking_rule};
-    use crate::strategy_optimization::OptimizationMode;
+    use super::{
+        candidate_status_label, next_action_copy, sparkline_points, validation_ranking_rule,
+    };
+    use crate::{
+        OptimizationCandidate, ReplayStrategyConfig, strategy_optimization::OptimizationMode,
+    };
+    use tradebot_strategy_sdk::FairValueGapConfig;
 
     #[test]
     fn sparkline_points_handle_flat_and_scaled_series() {
@@ -965,5 +1058,110 @@ mod tests {
             validation_ranking_rule(OptimizationMode::ExecutionAware)
                 .contains("validation/test health checks")
         );
+    }
+
+    #[test]
+    fn candidate_status_label_surfaces_key_decision_states() {
+        let mut candidate = sample_candidate();
+        assert_eq!(candidate_status_label(&candidate), "promotion-ready");
+
+        candidate.validation_trade_floor_met = false;
+        assert_eq!(candidate_status_label(&candidate), "thin-evidence");
+
+        let mut candidate = sample_candidate();
+        candidate.validation_stability_score = 20.0;
+        assert_eq!(candidate_status_label(&candidate), "unstable");
+
+        let mut candidate = sample_candidate();
+        candidate.test_realized_pnl = -1.0;
+        assert_eq!(candidate_status_label(&candidate), "fails-held-out-test");
+
+        let mut candidate = sample_candidate();
+        if let ReplayStrategyConfig::FairValueGap(mut cfg) = candidate.config {
+            cfg.trade_management.stop_loss_points = 0.0;
+            candidate.config = ReplayStrategyConfig::FairValueGap(cfg);
+        }
+        assert_eq!(candidate_status_label(&candidate), "invalid-exit-geometry");
+    }
+
+    #[test]
+    fn next_action_copy_matches_candidate_status() {
+        let candidate = sample_candidate();
+        assert!(next_action_copy(&candidate).contains("create a paper session"));
+
+        let mut unstable = sample_candidate();
+        unstable.validation_stability_score = 10.0;
+        assert!(next_action_copy(&unstable).contains("stability"));
+    }
+
+    fn sample_candidate() -> OptimizationCandidate {
+        OptimizationCandidate {
+            training_rank: 1,
+            config: ReplayStrategyConfig::FairValueGap(FairValueGapConfig::default()),
+            score: 10.0,
+            validation_score: 12.0,
+            objective_value: 10.0,
+            validation_objective_value: 12.0,
+            realized_pnl: 100.0,
+            gross_realized_pnl: 110.0,
+            commissions_paid: 10.0,
+            max_drawdown: 20.0,
+            closed_trades: 12,
+            generated_signals: 15,
+            blocked_signals: 2,
+            win_rate: 60.0,
+            payoff_ratio: 1.5,
+            profit_factor: 1.8,
+            expectancy: 5.0,
+            average_trade_net_pnl: 4.0,
+            saved_run_name: String::new(),
+            validation_run_name: String::new(),
+            test_run_name: String::new(),
+            dominant_blocker: None,
+            raw_signal_count: 15,
+            validation_raw_signal_count: 14,
+            test_raw_signal_count: 13,
+            recent_signals: vec![],
+            validation_recent_signals: vec![],
+            test_recent_signals: vec![],
+            trade_preview: vec![],
+            validation_trade_preview: vec![],
+            test_trade_preview: vec![],
+            validation_realized_pnl: 90.0,
+            validation_gross_realized_pnl: 100.0,
+            validation_commissions_paid: 10.0,
+            validation_max_drawdown: 18.0,
+            validation_closed_trades: 10,
+            validation_generated_signals: 14,
+            validation_blocked_signals: 1,
+            validation_win_rate: 58.0,
+            validation_payoff_ratio: 1.4,
+            validation_profit_factor: 1.6,
+            validation_expectancy: 4.5,
+            validation_average_trade_net_pnl: 4.1,
+            validation_dominant_blocker: None,
+            validation_slice_count: 3,
+            validation_supporting_slices: 3,
+            validation_weak_slices: 0,
+            validation_stability_score: 80.0,
+            validation_best_slice_value: 12.0,
+            validation_worst_slice_value: 8.0,
+            min_validation_closed_trades: 5,
+            validation_trade_floor_met: true,
+            test_objective_value: 11.0,
+            test_realized_pnl: 70.0,
+            test_gross_realized_pnl: 78.0,
+            test_commissions_paid: 8.0,
+            test_max_drawdown: 16.0,
+            test_closed_trades: 8,
+            test_generated_signals: 13,
+            test_blocked_signals: 1,
+            test_win_rate: 57.0,
+            test_payoff_ratio: 1.3,
+            test_profit_factor: 1.5,
+            test_expectancy: 3.8,
+            test_average_trade_net_pnl: 3.4,
+            test_dominant_blocker: None,
+        }
     }
 }
