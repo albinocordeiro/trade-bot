@@ -4,6 +4,7 @@ use crate::{
     strategy_catalog::{strategy_config_detail_lines, strategy_trade_management},
     strategy_optimization::{
         OptimizationCandidate, OptimizationMode, OptimizationPanelFocus, StrategyOptimizationState,
+        candidate_status,
     },
 };
 use ratatui::{
@@ -95,14 +96,19 @@ pub(crate) fn draw_strategy_optimization_body(
     );
     draw_convergence_panel(frame, top[1], optimization_form);
 
+    let total_candidates = optimization_form.optimized_candidates().len();
+    let visible_candidates = optimization_form.sorted_candidates();
+    let visible_candidate_count = visible_candidates.len();
     let mut candidate_lines = validation_first_candidate_intro_lines(
         optimization_form.mode(),
         optimization_form.objective().label(),
+        optimization_form.archive_filter().label(),
         optimization_form.archive_sort().label(),
+        visible_candidate_count,
+        total_candidates,
     );
     candidate_lines.extend(
-        optimization_form
-            .sorted_candidates()
+        visible_candidates
             .iter()
             .enumerate()
             .flat_map(|(index, candidate)| {
@@ -115,14 +121,24 @@ pub(crate) fn draw_strategy_optimization_body(
             })
             .collect::<Vec<_>>(),
     );
-    if optimization_form.optimized_candidates().is_empty() {
+    if total_candidates == 0 {
         candidate_lines
             .push(Line::from("No elite candidates yet. Start the optimizer to build the archive."));
+    } else if visible_candidate_count == 0 {
+        candidate_lines.push(Line::from(format!(
+            "No archived candidates currently match the '{}' filter. Press f to cycle buckets.",
+            optimization_form.archive_filter().label()
+        )));
     }
     draw_scrollable_text_panel(
         frame,
         bottom[0],
-        &format!("Validation-First Archive ({})", optimization_form.mode().label()),
+        &format!(
+            "Validation-First Archive ({} | {} | sort {})",
+            optimization_form.mode().label(),
+            optimization_form.archive_filter().label(),
+            optimization_form.archive_sort().label(),
+        ),
         candidate_lines,
         optimization_form.panel_scroll_offset(OptimizationPanelFocus::Archive),
         optimization_form.focused_panel() == OptimizationPanelFocus::Archive,
@@ -138,6 +154,9 @@ pub(crate) fn draw_strategy_optimization_body(
             optimization_form.validation_window_label(),
             optimization_form.test_window_label(),
             optimization_form.selected_archive_index(),
+            optimization_form.archive_filter().label(),
+            visible_candidate_count,
+            total_candidates,
             optimization_form.selected_candidate(),
         ),
         optimization_form.panel_scroll_offset(OptimizationPanelFocus::Incumbent),
