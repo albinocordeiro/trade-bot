@@ -3,6 +3,7 @@ mod candlestick_chart;
 mod paper_trading_tab;
 mod render;
 mod render_leaderboard;
+mod render_optimization;
 mod render_paper;
 mod render_runs;
 mod render_settings;
