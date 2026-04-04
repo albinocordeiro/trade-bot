@@ -5,6 +5,7 @@ use anyhow::{Result, bail};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use tradebot_domain::{Bar, OrderSide, Timeframe, TradingEnvironment, TradingProvider};
 use tradebot_storage::SqliteRepository;
+use tradebot_tui::PaperTradingAccountSummary;
 
 mod display;
 mod runtime;
@@ -238,6 +239,30 @@ pub(super) fn load_recent_bars_for_tui(
     let root = parse_paper_session_root(&session)?;
     let timeframe = session::parse_paper_session_timeframe(&session)?;
     load_provider_recent_bars(config, &session, root, timeframe, limit)
+}
+
+pub(super) fn load_account_snapshot_for_tui(
+    repository: &SqliteRepository,
+    config: &AppConfig,
+    session_id: i64,
+) -> Result<Option<PaperTradingAccountSummary>> {
+    let session = load_required_paper_session(repository, session_id)?;
+    Ok(load_provider_account_snapshot(config, &session)?.map(|snapshot| {
+        PaperTradingAccountSummary {
+            connected: snapshot.connected,
+            account_id: snapshot.account_id,
+            cash_balance: snapshot.cash_balance,
+            net_liquidation_value: snapshot.net_liquidation_value,
+            position_label: snapshot
+                .positions
+                .iter()
+                .find(|position| position.contract.root.as_str() == session.root)
+                .map(|position| {
+                    format!("{} {:?} x{}", position.contract, position.side, position.quantity)
+                })
+                .unwrap_or_else(|| "flat".to_string()),
+        }
+    }))
 }
 
 pub(super) fn spawn_paper_runtime_for_tui(

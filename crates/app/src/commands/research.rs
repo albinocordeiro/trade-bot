@@ -291,6 +291,7 @@ pub(super) fn run_tui_replay(
         || repository.load_recent_paper_trading_sessions(10),
         |session_id| repository.load_paper_trading_session_events(session_id, 20),
         |session_id| paper::load_recent_bars_for_tui(repository, config, session_id, 80),
+        |session_id| paper::load_account_snapshot_for_tui(repository, config, session_id),
         |entry| {
             paper::create_paper_trading_session_from_optimized_strategy(
                 repository,

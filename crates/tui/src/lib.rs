@@ -20,6 +20,7 @@ mod strategy_leaderboard;
 mod strategy_optimization;
 mod trades_tab;
 
+pub use paper_trading_tab::PaperTradingAccountSummary;
 pub use replay::{PlaybackSettings, run_replay_dashboard};
 pub use replay_compare::{ReplayCompareOverlay, ReplaySignalMarker};
 pub use strategy_catalog::{

@@ -3,6 +3,15 @@ use crossterm::event::KeyCode;
 use tradebot_domain::Bar;
 use tradebot_storage::{StoredPaperTradingSession, StoredPaperTradingSessionEvent};
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperTradingAccountSummary {
+    pub connected: bool,
+    pub account_id: Option<String>,
+    pub cash_balance: Option<f64>,
+    pub net_liquidation_value: Option<f64>,
+    pub position_label: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PaperTradingAction {
     None,
@@ -18,6 +27,7 @@ pub(crate) struct PaperTradingState {
     sessions: Vec<StoredPaperTradingSession>,
     session_events: Vec<StoredPaperTradingSessionEvent>,
     recent_bars: Vec<Bar>,
+    account_snapshot: Option<PaperTradingAccountSummary>,
     active_runtime_session_id: Option<i64>,
     active_runtime_pid: Option<u32>,
     selected_index: usize,
@@ -30,6 +40,7 @@ impl PaperTradingState {
             sessions,
             session_events: Vec::new(),
             recent_bars: Vec::new(),
+            account_snapshot: None,
             active_runtime_session_id: None,
             active_runtime_pid: None,
             selected_index: 0,
@@ -55,6 +66,10 @@ impl PaperTradingState {
 
     pub(crate) fn selected_recent_bars(&self) -> &[Bar] {
         &self.recent_bars
+    }
+
+    pub(crate) fn selected_account_snapshot(&self) -> Option<&PaperTradingAccountSummary> {
+        self.account_snapshot.as_ref()
     }
 
     pub(crate) fn status_message(&self) -> Option<&str> {
@@ -88,6 +103,7 @@ impl PaperTradingState {
         load_sessions: impl Fn() -> Result<Vec<StoredPaperTradingSession>>,
         load_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
         load_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
+        load_account_snapshot: impl Fn(i64) -> Result<Option<PaperTradingAccountSummary>>,
     ) {
         match load_sessions() {
             Ok(sessions) => {
@@ -95,7 +111,11 @@ impl PaperTradingState {
                 if self.selected_index >= self.sessions.len() {
                     self.selected_index = self.sessions.len().saturating_sub(1);
                 }
-                self.refresh_selected_session_context(load_events, load_recent_bars);
+                self.refresh_selected_session_context(
+                    load_events,
+                    load_recent_bars,
+                    load_account_snapshot,
+                );
             }
             Err(error) => {
                 self.status_message = Some(format!("Could not refresh paper sessions: {error}"));
@@ -107,10 +127,12 @@ impl PaperTradingState {
         &mut self,
         load_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
         load_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
+        load_account_snapshot: impl Fn(i64) -> Result<Option<PaperTradingAccountSummary>>,
     ) {
         let Some(session_id) = self.selected_session().map(|session| session.id) else {
             self.session_events.clear();
             self.recent_bars.clear();
+            self.account_snapshot = None;
             self.status_message = None;
             return;
         };
@@ -130,6 +152,14 @@ impl PaperTradingState {
             Err(error) => {
                 self.recent_bars.clear();
                 issues.push(format!("recent bars: {error}"));
+            }
+        }
+
+        match load_account_snapshot(session_id) {
+            Ok(snapshot) => self.account_snapshot = snapshot,
+            Err(error) => {
+                self.account_snapshot = None;
+                issues.push(format!("account snapshot: {error}"));
             }
         }
 
@@ -174,7 +204,7 @@ impl PaperTradingState {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaperTradingAction, PaperTradingState};
+    use super::{PaperTradingAccountSummary, PaperTradingAction, PaperTradingState};
     use crossterm::event::KeyCode;
     use tradebot_domain::{
         Bar, ContractRoot, InstrumentId, PaperTradingEventLevel, PaperTradingProvider,
@@ -231,6 +261,16 @@ mod tests {
         }
     }
 
+    fn snapshot() -> PaperTradingAccountSummary {
+        PaperTradingAccountSummary {
+            connected: true,
+            account_id: Some("DU123456".to_string()),
+            cash_balance: Some(1000.0),
+            net_liquidation_value: Some(1010.0),
+            position_label: "flat".to_string(),
+        }
+    }
+
     #[test]
     fn navigates_and_returns_start_run_and_stop_actions() {
         let mut state = PaperTradingState::new(vec![
@@ -254,10 +294,12 @@ mod tests {
             || Ok(vec![session(1, PaperTradingSessionStatus::Running)]),
             |session_id| Ok(vec![event(session_id, "runtime bootstrapped")]),
             |_| Ok(vec![bar()]),
+            |_| Ok(Some(snapshot())),
         );
 
         assert_eq!(state.selected_session_events().len(), 1);
         assert_eq!(state.selected_recent_bars().len(), 1);
+        assert!(state.selected_account_snapshot().is_some());
         assert_eq!(state.selected_session_events()[0].message, "runtime bootstrapped");
         assert!(state.status_message().is_none());
     }

@@ -1,7 +1,9 @@
 use crate::{
-    bar_aggregation::ChartBar, candlestick_chart::CandlestickChart,
-    paper_trading_tab::PaperTradingState,
+    bar_aggregation::ChartBar,
+    candlestick_chart::CandlestickChart,
+    paper_trading_tab::{PaperTradingAccountSummary, PaperTradingState},
 };
+use chrono::DateTime;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     prelude::Stylize,
@@ -11,6 +13,7 @@ use ratatui::{
 };
 use tradebot_domain::{Bar, Timeframe};
 use tradebot_storage::StoredPaperTradingSession;
+use tradebot_storage::StoredPaperTradingSessionEvent;
 
 pub(crate) fn draw_paper_trading_body(
     frame: &mut ratatui::Frame<'_>,
@@ -87,6 +90,9 @@ pub(crate) fn draw_paper_trading_body(
             paper_trading_detail_lines(
                 session,
                 paper_trading.status_message(),
+                paper_trading.selected_account_snapshot(),
+                paper_trading.selected_session_events(),
+                paper_trading.selected_recent_bars(),
                 paper_trading.active_runtime_session_id(),
                 paper_trading.active_runtime_pid(),
             )
@@ -119,6 +125,9 @@ pub(crate) fn draw_paper_trading_body(
 fn paper_trading_detail_lines(
     session: &StoredPaperTradingSession,
     status_message: Option<&str>,
+    account_snapshot: Option<&PaperTradingAccountSummary>,
+    session_events: &[StoredPaperTradingSessionEvent],
+    recent_bars: &[Bar],
     active_runtime_session_id: Option<i64>,
     active_runtime_pid: Option<u32>,
 ) -> Vec<Line<'static>> {
@@ -161,6 +170,19 @@ fn paper_trading_detail_lines(
                 .style(Style::default().fg(Color::LightRed)),
         );
     }
+    lines.push(Line::from(format!(
+        "Latest processed bar: {}",
+        latest_processed_bar_label(recent_bars)
+    )));
+    lines.push(Line::from(format!("Latest signal: {}", latest_signal_label(session_events))));
+    lines.push(Line::from(format!(
+        "Latest routed orders: {}",
+        latest_routed_orders_label(session_events)
+    )));
+    lines.push(Line::from(format!(
+        "Active broker position: {}",
+        active_position_label(account_snapshot)
+    )));
     if let Some(status_message) = status_message {
         lines.push(
             Line::from(format!("Operator status: {status_message}"))
@@ -296,11 +318,77 @@ fn recent_bar_lines(recent_bars: &[Bar]) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn latest_processed_bar_label(recent_bars: &[Bar]) -> String {
+    recent_bars
+        .last()
+        .map(|bar| bar.timestamp.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| "not available".to_string())
+}
+
+fn latest_signal_label(session_events: &[StoredPaperTradingSessionEvent]) -> String {
+    session_events
+        .iter()
+        .find_map(|event| parse_latest_signal_from_event(&event.message))
+        .unwrap_or_else(|| "no recent signal recorded".to_string())
+}
+
+fn latest_routed_orders_label(session_events: &[StoredPaperTradingSessionEvent]) -> String {
+    session_events
+        .iter()
+        .find_map(|event| parse_routed_orders_from_event(&event.message))
+        .map(|count| count.to_string())
+        .unwrap_or_else(|| "not available".to_string())
+}
+
+fn active_position_label(account_snapshot: Option<&PaperTradingAccountSummary>) -> String {
+    let Some(snapshot) = account_snapshot else {
+        return "no account snapshot".to_string();
+    };
+    snapshot.position_label.clone()
+}
+
+fn parse_routed_orders_from_event(message: &str) -> Option<usize> {
+    let marker = "routed_orders=";
+    let start = message.find(marker)? + marker.len();
+    let digits = message[start..]
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect::<String>();
+    digits.parse().ok()
+}
+
+fn parse_latest_signal_from_event(message: &str) -> Option<String> {
+    let signal_index = message.find(" signal ")?;
+    let timestamp = message[..signal_index]
+        .split_whitespace()
+        .last()
+        .unwrap_or_default()
+        .trim_start_matches("notes=")
+        .trim();
+    if DateTime::parse_from_rfc3339(timestamp).is_err() {
+        return None;
+    }
+
+    let remainder = &message[signal_index + " signal ".len()..];
+    let allowed_marker = " allowed=";
+    let allowed_index = remainder.find(allowed_marker)?;
+    let side = remainder[..allowed_index].trim();
+    let allowed = remainder[allowed_index + allowed_marker.len()..]
+        .split_whitespace()
+        .next()
+        .unwrap_or("unknown");
+    Some(format!("{side} (allowed={allowed}) @ {timestamp}"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{paper_chart_bars, paper_chart_interval_minutes, recent_bar_lines};
+    use super::{
+        latest_processed_bar_label, latest_routed_orders_label, latest_signal_label,
+        paper_chart_bars, paper_chart_interval_minutes, recent_bar_lines,
+    };
     use chrono::{TimeZone, Utc};
-    use tradebot_domain::{Bar, ContractRoot, InstrumentId, Timeframe};
+    use tradebot_domain::{Bar, ContractRoot, InstrumentId, PaperTradingEventLevel, Timeframe};
+    use tradebot_storage::StoredPaperTradingSessionEvent;
 
     fn bar(timeframe: Timeframe, minute: u32) -> Bar {
         Bar {
@@ -335,5 +423,20 @@ mod tests {
 
         assert!(rendered[0].contains("04-04 14:02"));
         assert_eq!(paper_chart_interval_minutes(&bars), 5);
+    }
+
+    #[test]
+    fn runtime_summary_helpers_extract_signal_and_routed_order_context() {
+        let events = vec![StoredPaperTradingSessionEvent {
+            session_id: 1,
+            recorded_at: "2026-04-04T14:02:00Z".to_string(),
+            level: PaperTradingEventLevel::Info,
+            message: "Processed 1 closed 1m bars; routed_orders=2; notes=2026-04-04T14:01:00+00:00 signal LONG allowed=true notes=none".to_string(),
+        }];
+        let bars = vec![bar(Timeframe::OneMinute, 1), bar(Timeframe::OneMinute, 2)];
+
+        assert_eq!(latest_routed_orders_label(&events), "2");
+        assert!(latest_signal_label(&events).contains("LONG"));
+        assert!(latest_processed_bar_label(&bars).contains("2026-04-04 14:02:00"));
     }
 }

@@ -1,3 +1,4 @@
+use crate::paper_trading_tab::PaperTradingAccountSummary;
 use crate::{
     paper_trading_tab::{PaperTradingAction, PaperTradingState},
     render::draw_tui,
@@ -291,6 +292,7 @@ pub fn run_replay_dashboard<S, G, F, O, C>(
     load_paper_trading_sessions: impl Fn() -> Result<Vec<StoredPaperTradingSession>>,
     load_paper_trading_session_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
     load_paper_trading_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
+    load_paper_trading_account_snapshot: impl Fn(i64) -> Result<Option<PaperTradingAccountSummary>>,
     create_paper_trading_session: impl Fn(
         &StoredOptimizedStrategyResult,
     ) -> Result<StoredPaperTradingSession>,
@@ -346,6 +348,7 @@ where
         load_paper_trading_sessions,
         load_paper_trading_session_events,
         load_paper_trading_recent_bars,
+        load_paper_trading_account_snapshot,
         create_paper_trading_session,
         start_paper_trading_session,
         run_paper_trading_session,
@@ -380,6 +383,7 @@ fn run_loop<B, S, G, F, O, C>(
     load_paper_trading_sessions: impl Fn() -> Result<Vec<StoredPaperTradingSession>>,
     load_paper_trading_session_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
     load_paper_trading_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
+    load_paper_trading_account_snapshot: impl Fn(i64) -> Result<Option<PaperTradingAccountSummary>>,
     create_paper_trading_session: impl Fn(
         &StoredOptimizedStrategyResult,
     ) -> Result<StoredPaperTradingSession>,
@@ -656,6 +660,9 @@ where
                                         &load_paper_trading_sessions,
                                         |session_id| load_paper_trading_session_events(session_id),
                                         |session_id| load_paper_trading_recent_bars(session_id),
+                                        |session_id| {
+                                            load_paper_trading_account_snapshot(session_id)
+                                        },
                                     );
                                     paper_trading.set_status(format!(
                                         "Created paper session {} for {}.",
@@ -683,6 +690,7 @@ where
                                 &load_paper_trading_sessions,
                                 |session_id| load_paper_trading_session_events(session_id),
                                 |session_id| load_paper_trading_recent_bars(session_id),
+                                |session_id| load_paper_trading_account_snapshot(session_id),
                             );
                             continue;
                         }
@@ -695,6 +703,9 @@ where
                                             load_paper_trading_session_events(selected_id)
                                         },
                                         |selected_id| load_paper_trading_recent_bars(selected_id),
+                                        |selected_id| {
+                                            load_paper_trading_account_snapshot(selected_id)
+                                        },
                                     );
                                     paper_trading.set_status(format!(
                                         "Started paper session {} for {}. Run `paper run --session-id {}` in another terminal to keep the autonomous loop polling.",
@@ -765,6 +776,9 @@ where
                                             load_paper_trading_session_events(selected_id)
                                         },
                                         |selected_id| load_paper_trading_recent_bars(selected_id),
+                                        |selected_id| {
+                                            load_paper_trading_account_snapshot(selected_id)
+                                        },
                                     );
                                     paper_trading.set_status(format!(
                                         "Stopped paper session {} for {}.",
@@ -816,6 +830,7 @@ where
                                 &load_paper_trading_sessions,
                                 |session_id| load_paper_trading_session_events(session_id),
                                 |session_id| load_paper_trading_recent_bars(session_id),
+                                |session_id| load_paper_trading_account_snapshot(session_id),
                             );
                         }
                     }
@@ -843,6 +858,7 @@ where
                                 &load_paper_trading_sessions,
                                 |session_id| load_paper_trading_session_events(session_id),
                                 |session_id| load_paper_trading_recent_bars(session_id),
+                                |session_id| load_paper_trading_account_snapshot(session_id),
                             );
                         }
                     }
@@ -952,6 +968,7 @@ where
                         &load_paper_trading_sessions,
                         |session_id| load_paper_trading_session_events(session_id),
                         |session_id| load_paper_trading_recent_bars(session_id),
+                        |session_id| load_paper_trading_account_snapshot(session_id),
                     );
                     last_paper_refresh = Instant::now();
                 }
