@@ -139,7 +139,9 @@ fn paper_trading_detail_lines(
         Line::from(format!(
             "Account: {} | net liq {} | cash {} | position {}",
             account_id_label(account_snapshot),
-            account_value_label(account_snapshot.and_then(|snapshot| snapshot.net_liquidation_value)),
+            account_value_label(
+                account_snapshot.and_then(|snapshot| snapshot.net_liquidation_value)
+            ),
             account_value_label(account_snapshot.and_then(|snapshot| snapshot.cash_balance)),
             active_position_label(account_snapshot)
         )),
@@ -156,10 +158,7 @@ fn paper_trading_detail_lines(
             latest_routed_orders_label(session_events),
             latest_order_status_label(session_events)
         )),
-        Line::from(format!(
-            "Runtime note: {}",
-            latest_runtime_note_label(session_events)
-        )),
+        Line::from(format!("Runtime note: {}", latest_runtime_note_label(session_events))),
         Line::from(format!(
             "Lifecycle: created {} | updated {}{}{}",
             session.created_at,
@@ -199,11 +198,8 @@ fn paper_session_list_title_line(
     selected: bool,
 ) -> Line<'static> {
     let prefix = if selected { "› " } else { "  " };
-    let strategy_style = if selected {
-        Style::default().fg(Color::Yellow).bold()
-    } else {
-        Style::default().bold()
-    };
+    let strategy_style =
+        if selected { Style::default().fg(Color::Yellow).bold() } else { Style::default().bold() };
 
     Line::from(vec![
         Span::raw(prefix),
@@ -218,8 +214,12 @@ fn paper_session_list_title_line(
 
 fn paper_session_list_context_line(session: &StoredPaperTradingSession) -> Line<'static> {
     Line::from(format!(
-        "    {} • {} {} • source {}",
-        session.provider, session.environment, session.root, session.market_data_source
+        "    {} • {} • {} {} • source {}",
+        session.provider,
+        session.environment,
+        session.root,
+        session.timeframe,
+        session.market_data_source
     ))
 }
 
@@ -240,12 +240,7 @@ fn paper_session_badge_line(
         account_connection_badge(account_snapshot),
     ];
 
-    badges.push(Span::raw(" "));
-    badges.push(runtime_badge(
-        session.id,
-        active_runtime_session_id,
-        active_runtime_pid,
-    ));
+    badges.push(runtime_badge(session.id, active_runtime_session_id, active_runtime_pid));
 
     let mut spans = Vec::with_capacity(badges.len() * 2);
     for (index, badge) in badges.into_iter().enumerate() {
@@ -547,16 +542,13 @@ fn session_status_badge(status: PaperTradingSessionStatus) -> Span<'static> {
             Style::default().fg(Color::White).bg(Color::Red).bold()
         }
     };
-    badge(
-        format!(" {} ", status.as_str().replace('_', " ").to_uppercase()),
-        style,
-    )
+    badge(format!(" {} ", status.as_str().replace('_', " ").to_uppercase()), style)
 }
 
 fn feed_badge(feed_freshness: &str) -> Span<'static> {
     badge(
         format!(" FEED {} ", feed_freshness.to_uppercase()),
-        feed_freshness_style(&[], None)
+        Style::default()
             .fg(match feed_freshness {
                 value if value.starts_with("healthy") => Color::Black,
                 value if value.starts_with("slow") || value.starts_with("waiting") => Color::Black,
@@ -564,16 +556,16 @@ fn feed_badge(feed_freshness: &str) -> Span<'static> {
             })
             .bg(match feed_freshness {
                 value if value.starts_with("healthy") => Color::LightGreen,
-                value if value.starts_with("slow") || value.starts_with("waiting") => {
-                    Color::Yellow
-                }
+                value if value.starts_with("slow") || value.starts_with("waiting") => Color::Yellow,
                 _ => Color::Red,
             })
             .bold(),
     )
 }
 
-fn account_connection_badge(account_snapshot: Option<&PaperTradingAccountSummary>) -> Span<'static> {
+fn account_connection_badge(
+    account_snapshot: Option<&PaperTradingAccountSummary>,
+) -> Span<'static> {
     let (label, style) = match account_snapshot {
         Some(snapshot) if snapshot.connected => (
             " ACCOUNT CONNECTED ".to_string(),
@@ -600,9 +592,7 @@ fn runtime_badge(
         return badge(
             format!(
                 " RUNTIME ACTIVE{} ",
-                active_runtime_pid
-                    .map(|pid| format!(" PID {pid}"))
-                    .unwrap_or_default()
+                active_runtime_pid.map(|pid| format!(" PID {pid}")).unwrap_or_default()
             ),
             Style::default().fg(Color::Black).bg(Color::LightGreen).bold(),
         );
@@ -817,12 +807,8 @@ mod tests {
                 .contains("press s to snapshot/start")
         );
         assert!(
-            operator_next_step_label(
-                &session(PaperTradingSessionStatus::Failed),
-                None,
-                None
-            )
-            .contains("latest error")
+            operator_next_step_label(&session(PaperTradingSessionStatus::Failed), None, None)
+                .contains("latest error")
         );
     }
 
