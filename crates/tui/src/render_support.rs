@@ -219,7 +219,7 @@ where
                         "Saved runs will appear here after backtests and optimization candidates are stored."
                             .to_string()
                     } else {
-                        "Compare the selected run, or press x to export its trades to CSV."
+                        "Compare the selected run, press x for CSV, or press m for a journal-ready markdown summary."
                             .to_string()
                     }
                 });
@@ -231,6 +231,8 @@ where
                 Span::raw(" change selected run  "),
                 Span::styled("x", Style::default().fg(Color::Cyan)),
                 Span::raw(" export csv  "),
+                Span::styled("m", Style::default().fg(Color::Cyan)),
+                Span::raw(" export journal  "),
                 Span::styled("Tab", Style::default().fg(Color::Cyan)),
                 Span::raw(" switch view  "),
                 Span::raw(status),

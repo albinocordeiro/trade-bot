@@ -284,6 +284,7 @@ pub fn run_replay_dashboard<S, G, F, O, C>(
     compare_strategies: C,
     load_run_trade_quality: impl Fn(&str) -> Result<TradeQualityMetrics>,
     export_run_csv: impl Fn(&str) -> Result<PathBuf>,
+    export_run_markdown: impl Fn(&str) -> Result<PathBuf>,
     load_strategy_leaderboard: impl Fn() -> Result<Vec<StoredOptimizedStrategyResult>>,
     load_paper_trading_sessions: impl Fn() -> Result<Vec<StoredPaperTradingSession>>,
     create_paper_trading_session: impl Fn(
@@ -334,6 +335,7 @@ where
         compare_strategies,
         load_run_trade_quality,
         export_run_csv,
+        export_run_markdown,
         load_strategy_leaderboard,
         load_paper_trading_sessions,
         create_paper_trading_session,
@@ -363,6 +365,7 @@ fn run_loop<B, S, G, F, O, C>(
     compare_strategies: C,
     load_run_trade_quality: impl Fn(&str) -> Result<TradeQualityMetrics>,
     export_run_csv: impl Fn(&str) -> Result<PathBuf>,
+    export_run_markdown: impl Fn(&str) -> Result<PathBuf>,
     load_strategy_leaderboard: impl Fn() -> Result<Vec<StoredOptimizedStrategyResult>>,
     load_paper_trading_sessions: impl Fn() -> Result<Vec<StoredPaperTradingSession>>,
     create_paper_trading_session: impl Fn(
@@ -587,6 +590,26 @@ where
                                     Err(error) => {
                                         run_comparison.set_status(format!(
                                             "Export failed for {}: {}",
+                                            run_name, error
+                                        ));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        RunComparisonAction::ExportSelectedJournal => {
+                            if let Some(run_name) = run_comparison.selected_run_name() {
+                                match export_run_markdown(run_name) {
+                                    Ok(path) => {
+                                        run_comparison.set_status(format!(
+                                            "Exported {} journal summary to {}",
+                                            run_name,
+                                            path.display()
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        run_comparison.set_status(format!(
+                                            "Journal export failed for {}: {}",
                                             run_name, error
                                         ));
                                     }

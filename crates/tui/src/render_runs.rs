@@ -193,6 +193,14 @@ fn selected_run_lines(
         }
     }
 
+    lines.push(Line::from(""));
+    lines.push(
+        Line::from(
+            "Research journal: press m to export a markdown snapshot with this run's metrics and nearby comparison context.",
+        )
+        .style(Style::default().fg(Color::Cyan)),
+    );
+
     lines
 }
 
@@ -256,6 +264,7 @@ mod tests {
         assert!(rendered.iter().any(|line| line.contains("Train/validate net delta: +70.00")));
         assert!(rendered.iter().any(|line| line.contains("Baseline: baseline")));
         assert!(rendered.iter().any(|line| line.contains("Net PnL delta: +50.00")));
+        assert!(rendered.iter().any(|line| line.contains("Research journal: press m")));
         assert!(rendered.iter().any(|line| line.contains("Closed trades delta: +3")));
         assert!(rendered.iter().any(|line| line.contains("Signals delta: -2")));
     }

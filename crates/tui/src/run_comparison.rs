@@ -7,6 +7,7 @@ pub(crate) enum RunComparisonAction {
     None,
     Redraw,
     ExportSelected,
+    ExportSelectedJournal,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +137,9 @@ impl RunComparisonState {
             KeyCode::Char('x') if self.selected_run().is_some() => {
                 RunComparisonAction::ExportSelected
             }
+            KeyCode::Char('m') if self.selected_run().is_some() => {
+                RunComparisonAction::ExportSelectedJournal
+            }
             _ => RunComparisonAction::None,
         }
     }
@@ -197,6 +201,10 @@ mod tests {
         let mut state = RunComparisonState::new(vec![run("a", "1")]);
 
         assert_eq!(state.handle_key(KeyCode::Char('x')), RunComparisonAction::ExportSelected);
+        assert_eq!(
+            state.handle_key(KeyCode::Char('m')),
+            RunComparisonAction::ExportSelectedJournal
+        );
     }
 
     #[test]
