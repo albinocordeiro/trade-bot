@@ -289,6 +289,7 @@ pub(super) fn run_tui_replay(
         |run_name| export_run_journal_markdown(repository, run_name),
         || repository.load_top_optimized_strategy_results(3),
         || repository.load_recent_paper_trading_sessions(10),
+        |session_id| repository.load_paper_trading_session_events(session_id, 20),
         |entry| {
             paper::create_paper_trading_session_from_optimized_strategy(
                 repository,
@@ -299,6 +300,7 @@ pub(super) fn run_tui_replay(
                 "tui_leaderboard",
             )
         },
+        |session_id| paper::start_paper_trading_session_for_tui(repository, config, session_id),
         |session_id| paper::stop_paper_trading_session(repository, session_id),
     )
 }
@@ -448,24 +450,10 @@ fn build_run_journal_markdown(
     writeln!(&mut markdown, "## Snapshot").unwrap();
     writeln!(&mut markdown, "- Saved: {}", selected_run.created_at).unwrap();
     writeln!(&mut markdown, "- Kind: {}", human_run_kind_label(&selected_run.run_kind)).unwrap();
-    writeln!(
-        &mut markdown,
-        "- Strategy: {}",
-        selected_run.strategy_name
-    )
-    .unwrap();
-    writeln!(
-        &mut markdown,
-        "- Market: {} {}",
-        selected_run.root, selected_run.timeframe
-    )
-    .unwrap();
-    writeln!(
-        &mut markdown,
-        "- Range: {} -> {}",
-        selected_run.start_at, selected_run.end_at
-    )
-    .unwrap();
+    writeln!(&mut markdown, "- Strategy: {}", selected_run.strategy_name).unwrap();
+    writeln!(&mut markdown, "- Market: {} {}", selected_run.root, selected_run.timeframe).unwrap();
+    writeln!(&mut markdown, "- Range: {} -> {}", selected_run.start_at, selected_run.end_at)
+        .unwrap();
     if let Some(rank) = selected_run.run_rank {
         writeln!(&mut markdown, "- Optimization rank: #{rank}").unwrap();
     }
@@ -478,23 +466,14 @@ fn build_run_journal_markdown(
     writeln!(
         &mut markdown,
         "- Net PnL: {:.2} (gross {:.2}, fees {:.2})",
-        selected_run.realized_pnl,
-        selected_run.gross_realized_pnl,
-        selected_run.commissions_paid
+        selected_run.realized_pnl, selected_run.gross_realized_pnl, selected_run.commissions_paid
     )
     .unwrap();
-    writeln!(
-        &mut markdown,
-        "- Max drawdown: {:.2}",
-        selected_run.max_drawdown
-    )
-    .unwrap();
+    writeln!(&mut markdown, "- Max drawdown: {:.2}", selected_run.max_drawdown).unwrap();
     writeln!(
         &mut markdown,
         "- Signals: {} | Closed trades: {} | Bars processed: {}",
-        selected_run.generated_signals,
-        selected_run.closed_trades,
-        selected_run.processed_bars
+        selected_run.generated_signals, selected_run.closed_trades, selected_run.processed_bars
     )
     .unwrap();
 
@@ -522,18 +501,11 @@ fn build_run_journal_markdown(
             .unwrap();
         }
         Some(_) => {
-            writeln!(
-                &mut markdown,
-                "- No closed trades were stored for this run yet."
-            )
-            .unwrap();
+            writeln!(&mut markdown, "- No closed trades were stored for this run yet.").unwrap();
         }
         None => {
-            writeln!(
-                &mut markdown,
-                "- Trade quality metrics were unavailable for this run."
-            )
-            .unwrap();
+            writeln!(&mut markdown, "- Trade quality metrics were unavailable for this run.")
+                .unwrap();
         }
     }
 
@@ -562,11 +534,8 @@ fn build_run_journal_markdown(
             .unwrap();
         }
         None => {
-            writeln!(
-                &mut markdown,
-                "- No walk-forward peer was found for this saved run."
-            )
-            .unwrap();
+            writeln!(&mut markdown, "- No walk-forward peer was found for this saved run.")
+                .unwrap();
         }
     }
 
@@ -601,21 +570,13 @@ fn build_run_journal_markdown(
             .unwrap();
         }
         None => {
-            writeln!(
-                &mut markdown,
-                "- No older saved run was available for comparison."
-            )
-            .unwrap();
+            writeln!(&mut markdown, "- No older saved run was available for comparison.").unwrap();
         }
     }
 
     writeln!(&mut markdown).unwrap();
     writeln!(&mut markdown, "## Research Prompts").unwrap();
-    writeln!(
-        &mut markdown,
-        "- What chart events explain the net PnL result on this run?"
-    )
-    .unwrap();
+    writeln!(&mut markdown, "- What chart events explain the net PnL result on this run?").unwrap();
     writeln!(
         &mut markdown,
         "- Does the drawdown profile justify the delta versus the previous saved run?"

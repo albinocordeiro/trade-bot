@@ -218,3 +218,11 @@ pub(super) fn stop_paper_trading_session(
 ) -> Result<tradebot_storage::StoredPaperTradingSession> {
     session::stop_paper_trading_session(repository, session_id)
 }
+
+pub(super) fn start_paper_trading_session_for_tui(
+    repository: &SqliteRepository,
+    config: &AppConfig,
+    session_id: i64,
+) -> Result<tradebot_storage::StoredPaperTradingSession> {
+    session::start_paper_trading_session(repository, config, session_id)
+}
