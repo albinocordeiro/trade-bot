@@ -117,27 +117,40 @@ pub(super) fn start_paper_trading_session(
             )?;
             Ok(updated)
         }
-        Ok(None) => bail!(
-            "provider '{}' is not startable yet; implement its adapter before starting sessions",
-            session.provider
-        ),
+        Ok(None) => {
+            let message = format!(
+                "provider '{}' is not startable yet; implement its adapter before starting sessions",
+                session.provider
+            );
+            record_session_start_failure(repository, session_id, &message)?;
+            bail!("{message}");
+        }
         Err(error) => {
             let message = error.to_string();
-            repository.update_paper_trading_session_status(
-                session_id,
-                PaperTradingSessionStatus::Failed,
-                Some(&message),
-            )?;
-            repository.record_paper_trading_session_event(
-                session_id,
-                PaperTradingEventLevel::Error,
-                &format!("Session start failed: {message}"),
-            )?;
+            record_session_start_failure(repository, session_id, &message)?;
             Err(error)
         }
     }?;
 
     Ok(start_result)
+}
+
+fn record_session_start_failure(
+    repository: &SqliteRepository,
+    session_id: i64,
+    message: &str,
+) -> Result<()> {
+    repository.update_paper_trading_session_status(
+        session_id,
+        PaperTradingSessionStatus::Failed,
+        Some(message),
+    )?;
+    repository.record_paper_trading_session_event(
+        session_id,
+        PaperTradingEventLevel::Error,
+        &format!("Session start failed: {message}"),
+    )?;
+    Ok(())
 }
 
 pub(super) fn load_required_paper_session(
@@ -223,4 +236,174 @@ pub(super) fn stop_paper_trading_session(
         "Paper session marked as stopped by the operator.",
     )?;
     Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        create_paper_trading_session_from_optimized_strategy, start_paper_trading_session,
+        stop_paper_trading_session,
+    };
+    use crate::config::AppConfig;
+    use chrono::Utc;
+    use std::{fs, path::PathBuf};
+    use tradebot_domain::{
+        PaperTradingEventLevel, PaperTradingProvider, PaperTradingSessionStatus, TradingEnvironment,
+    };
+    use tradebot_storage::{
+        OptimizedStrategyResultRecord, PaperTradingSessionRecord, SqliteRepository,
+    };
+
+    #[test]
+    fn create_from_optimized_strategy_records_pending_configuration_guidance() {
+        let path = temporary_sqlite_path("paper-create-pending-configuration");
+        let repository = SqliteRepository::new(&path).expect("temporary sqlite repository");
+        let entry = repository
+            .upsert_optimized_strategy_result(&sample_optimized_strategy_result("pending-config"))
+            .expect("optimized result");
+
+        let session = create_paper_trading_session_from_optimized_strategy(
+            &repository,
+            &AppConfig::default(),
+            &entry,
+            PaperTradingProvider::Unspecified,
+            TradingEnvironment::Paper,
+            "operator_dashboard",
+        )
+        .expect("paper session");
+
+        assert_eq!(session.status, PaperTradingSessionStatus::PendingConfiguration);
+        let events = repository
+            .load_paper_trading_session_events(session.id, 5)
+            .expect("load creation events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, PaperTradingEventLevel::Info);
+        assert!(
+            events[0].message.contains("choose a broker provider before starting live execution")
+        );
+
+        drop(repository);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn start_marks_non_startable_provider_as_failed_and_records_error_event() {
+        let path = temporary_sqlite_path("paper-start-non-startable-provider");
+        let repository = SqliteRepository::new(&path).expect("temporary sqlite repository");
+        let session = repository
+            .create_paper_trading_session(&sample_session_record(
+                PaperTradingSessionStatus::Configured,
+                PaperTradingProvider::TopstepX,
+                TradingEnvironment::Evaluation,
+            ))
+            .expect("paper session");
+
+        let error = start_paper_trading_session(&repository, &AppConfig::default(), session.id)
+            .expect_err("non-startable provider should fail");
+        let message = error.to_string();
+
+        assert!(message.contains("provider 'topstepx' is not startable yet"));
+        let updated = repository
+            .load_paper_trading_session(session.id)
+            .expect("reload session")
+            .expect("persisted session");
+        assert_eq!(updated.status, PaperTradingSessionStatus::Failed);
+        assert_eq!(updated.latest_error.as_deref(), Some(message.as_str()));
+
+        let events = repository
+            .load_paper_trading_session_events(session.id, 5)
+            .expect("load failure events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, PaperTradingEventLevel::Error);
+        assert_eq!(events[0].message, format!("Session start failed: {message}"));
+
+        drop(repository);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn stop_records_operator_event_for_session_history() {
+        let path = temporary_sqlite_path("paper-stop-records-event");
+        let repository = SqliteRepository::new(&path).expect("temporary sqlite repository");
+        let session = repository
+            .create_paper_trading_session(&sample_session_record(
+                PaperTradingSessionStatus::Running,
+                PaperTradingProvider::Ibkr,
+                TradingEnvironment::Paper,
+            ))
+            .expect("paper session");
+
+        let stopped = stop_paper_trading_session(&repository, session.id).expect("stop session");
+
+        assert_eq!(stopped.status, PaperTradingSessionStatus::Stopped);
+        let events =
+            repository.load_paper_trading_session_events(session.id, 5).expect("load stop events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, PaperTradingEventLevel::Info);
+        assert_eq!(events[0].message, "Paper session marked as stopped by the operator.");
+
+        drop(repository);
+        let _ = fs::remove_file(path);
+    }
+
+    fn sample_optimized_strategy_result(signature: &str) -> OptimizedStrategyResultRecord {
+        OptimizedStrategyResultRecord {
+            strategy_name: "moving_average_crossover".to_string(),
+            strategy_signature: signature.to_string(),
+            strategy_config_json: "{}".to_string(),
+            simulation_settings_json: "{}".to_string(),
+            optimization_mode: "execution-aware".to_string(),
+            optimization_objective: "validation pnl".to_string(),
+            root: "MNQ".to_string(),
+            timeframe: "1m".to_string(),
+            test_start_at: "2026-04-04T13:00:00Z".to_string(),
+            test_end_at: "2026-04-04T14:00:00Z".to_string(),
+            validation_score: 1.0,
+            validation_objective_value: 1.0,
+            test_objective_value: 1.0,
+            test_realized_pnl: 1.0,
+            test_gross_realized_pnl: 1.0,
+            test_commissions_paid: 0.0,
+            test_max_drawdown: 0.0,
+            test_closed_trades: 1,
+            test_generated_signals: 1,
+            test_blocked_signals: 0,
+            test_win_rate: 1.0,
+            test_profit_factor: 1.0,
+            test_expectancy: 1.0,
+            test_average_trade_net_pnl: 1.0,
+        }
+    }
+
+    fn sample_session_record(
+        status: PaperTradingSessionStatus,
+        provider: PaperTradingProvider,
+        environment: TradingEnvironment,
+    ) -> PaperTradingSessionRecord {
+        PaperTradingSessionRecord {
+            status,
+            provider,
+            environment,
+            market_data_source: "demo".to_string(),
+            strategy_name: "moving_average_crossover".to_string(),
+            strategy_signature: "sig".to_string(),
+            strategy_config_json: "{}".to_string(),
+            simulation_settings_json: "{}".to_string(),
+            optimization_mode: "execution-aware".to_string(),
+            optimization_objective: "validation pnl".to_string(),
+            root: "MNQ".to_string(),
+            timeframe: "1m".to_string(),
+            selected_recorded_at: "2026-04-04T13:54:00Z".to_string(),
+            selected_test_start_at: "2026-04-04T13:00:00Z".to_string(),
+            selected_test_end_at: "2026-04-04T14:00:00Z".to_string(),
+        }
+    }
+
+    fn temporary_sqlite_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "tradebot-{label}-{}-{}.sqlite",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ))
+    }
 }
