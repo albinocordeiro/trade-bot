@@ -22,11 +22,11 @@ pub(crate) fn draw_paper_trading_body(
 ) {
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
+        .constraints([Constraint::Percentage(32), Constraint::Percentage(68)])
         .split(area);
     let detail_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(12), Constraint::Min(10), Constraint::Min(8)])
+        .constraints([Constraint::Length(11), Constraint::Min(10), Constraint::Min(8)])
         .split(chunks[1]);
 
     let list_lines = if paper_trading.sessions().is_empty() {
@@ -92,7 +92,7 @@ pub(crate) fn draw_paper_trading_body(
 
     frame.render_widget(
         Paragraph::new(Text::from(detail_lines))
-            .block(Block::default().borders(Borders::ALL).title("Paper Session Detail"))
+            .block(Block::default().borders(Borders::ALL).title("Paper Session Summary"))
             .wrap(Wrap { trim: false }),
         detail_chunks[0],
     );
@@ -118,26 +118,21 @@ fn paper_trading_detail_lines(
     let feed_freshness = feed_freshness_label(recent_bars, last_refresh_at);
     let latest_error = latest_error_summary(session, session_events);
     let mut lines = vec![
-        paper_session_badge_line(
-            session,
-            account_snapshot,
-            &feed_freshness,
-            active_runtime_session_id,
-            active_runtime_pid,
-        ),
+        paper_session_status_badge_line(session, active_runtime_session_id, active_runtime_pid),
+        paper_session_health_badge_line(account_snapshot, &feed_freshness),
         Line::from(format!(
-            "Strategy: {} | {} {} | source {}",
+            "Strategy: {} | {} {} | feed {}",
             session.strategy_name.replace('_', " "),
             session.root,
             session.timeframe,
             session.market_data_source
         )),
         Line::from(format!(
-            "Selected window: {} → {}",
+            "Window: {} → {}",
             session.selected_test_start_at, session.selected_test_end_at
         )),
         Line::from(format!(
-            "Account: {} | net liq {} | cash {} | position {}",
+            "Account: {} | net liq {} | cash {} | pos {}",
             account_id_label(account_snapshot),
             account_value_label(
                 account_snapshot.and_then(|snapshot| snapshot.net_liquidation_value)
@@ -153,7 +148,7 @@ fn paper_trading_detail_lines(
         ))
         .style(feed_freshness_style(recent_bars, last_refresh_at)),
         Line::from(format!(
-            "Signal/orders: {} | routed {} | {}",
+            "Flow: {} | routed {} | {}",
             latest_signal_label(session_events),
             latest_routed_orders_label(session_events),
             latest_order_status_label(session_events)
@@ -223,33 +218,26 @@ fn paper_session_list_context_line(session: &StoredPaperTradingSession) -> Line<
     ))
 }
 
-fn paper_session_badge_line(
+fn paper_session_status_badge_line(
     session: &StoredPaperTradingSession,
-    account_snapshot: Option<&PaperTradingAccountSummary>,
-    feed_freshness: &str,
     active_runtime_session_id: Option<i64>,
     active_runtime_pid: Option<u32>,
 ) -> Line<'static> {
-    let mut badges = vec![
+    Line::from(join_badges(vec![
         session_status_badge(session.status),
-        badge(
-            format!(" {} {} ", session.provider, session.environment),
-            Style::default().fg(Color::White).bg(Color::Blue).bold(),
-        ),
+        provider_environment_badge(session),
+        runtime_badge(session.id, active_runtime_session_id, active_runtime_pid),
+    ]))
+}
+
+fn paper_session_health_badge_line(
+    account_snapshot: Option<&PaperTradingAccountSummary>,
+    feed_freshness: &str,
+) -> Line<'static> {
+    Line::from(join_badges(vec![
         feed_badge(feed_freshness),
         account_connection_badge(account_snapshot),
-    ];
-
-    badges.push(runtime_badge(session.id, active_runtime_session_id, active_runtime_pid));
-
-    let mut spans = Vec::with_capacity(badges.len() * 2);
-    for (index, badge) in badges.into_iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::raw(" "));
-        }
-        spans.push(badge);
-    }
-    Line::from(spans)
+    ]))
 }
 
 fn paper_trading_event_lines(paper_trading: &PaperTradingState) -> Vec<Line<'static>> {
@@ -545,22 +533,23 @@ fn session_status_badge(status: PaperTradingSessionStatus) -> Span<'static> {
     badge(format!(" {} ", status.as_str().replace('_', " ").to_uppercase()), style)
 }
 
-fn feed_badge(feed_freshness: &str) -> Span<'static> {
+fn provider_environment_badge(session: &StoredPaperTradingSession) -> Span<'static> {
     badge(
-        format!(" FEED {} ", feed_freshness.to_uppercase()),
-        Style::default()
-            .fg(match feed_freshness {
-                value if value.starts_with("healthy") => Color::Black,
-                value if value.starts_with("slow") || value.starts_with("waiting") => Color::Black,
-                _ => Color::White,
-            })
-            .bg(match feed_freshness {
-                value if value.starts_with("healthy") => Color::LightGreen,
-                value if value.starts_with("slow") || value.starts_with("waiting") => Color::Yellow,
-                _ => Color::Red,
-            })
-            .bold(),
+        format!(" {} {} ", session.provider, session.environment),
+        Style::default().fg(Color::White).bg(Color::Blue).bold(),
     )
+}
+
+fn feed_badge(feed_freshness: &str) -> Span<'static> {
+    let (label, foreground, background) = match feed_freshness {
+        value if value.starts_with("healthy") => {
+            (" FEED HEALTHY ", Color::Black, Color::LightGreen)
+        }
+        value if value.starts_with("slow") => (" FEED SLOW ", Color::Black, Color::Yellow),
+        value if value.starts_with("waiting") => (" FEED WAITING ", Color::Black, Color::Yellow),
+        _ => (" FEED STALE ", Color::White, Color::Red),
+    };
+    badge(label, Style::default().fg(foreground).bg(background).bold())
 }
 
 fn account_connection_badge(
@@ -568,17 +557,15 @@ fn account_connection_badge(
 ) -> Span<'static> {
     let (label, style) = match account_snapshot {
         Some(snapshot) if snapshot.connected => (
-            " ACCOUNT CONNECTED ".to_string(),
+            " ACCOUNT UP ".to_string(),
             Style::default().fg(Color::Black).bg(Color::LightGreen).bold(),
         ),
-        Some(_) => (
-            " ACCOUNT DISCONNECTED ".to_string(),
-            Style::default().fg(Color::White).bg(Color::Red).bold(),
-        ),
-        None => (
-            " ACCOUNT SNAPSHOT N/A ".to_string(),
-            Style::default().fg(Color::Black).bg(Color::Gray).bold(),
-        ),
+        Some(_) => {
+            (" ACCOUNT DOWN ".to_string(), Style::default().fg(Color::White).bg(Color::Red).bold())
+        }
+        None => {
+            (" ACCOUNT N/A ".to_string(), Style::default().fg(Color::Black).bg(Color::Gray).bold())
+        }
     };
     badge(label, style)
 }
@@ -606,6 +593,17 @@ fn runtime_badge(
 
 fn badge(label: impl Into<String>, style: Style) -> Span<'static> {
     Span::styled(label.into(), style)
+}
+
+fn join_badges(badges: Vec<Span<'static>>) -> Vec<Span<'static>> {
+    let mut spans = Vec::with_capacity(badges.len() * 2);
+    for (index, badge) in badges.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(badge);
+    }
+    spans
 }
 
 fn parse_routed_orders_from_event(message: &str) -> Option<usize> {
@@ -793,9 +791,13 @@ mod tests {
         let rendered =
             lines.into_iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
 
+        assert!(rendered.contains("RUNTIME ACTIVE PID 4321"));
+        assert!(rendered.contains("FEED "));
+        assert!(rendered.contains("ACCOUNT UP"));
         assert!(rendered.contains("Account: connected DU123456"));
         assert!(rendered.contains("net liq 1010.00"));
-        assert!(rendered.contains("position MNQM26 Long x1"));
+        assert!(rendered.contains("pos MNQM26 Long x1"));
+        assert!(rendered.contains("Flow:"));
         assert!(rendered.contains("Runtime note:"));
         assert!(rendered.contains("runtime is active in this tab"));
     }
