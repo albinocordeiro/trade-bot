@@ -784,8 +784,9 @@ fn draw_paper_trading_body(
                     ))
                     .style(style),
                     Line::from(format!(
-                        "    provider {} | {} {} | source {}",
+                        "    provider {} | env {} | {} {} | source {}",
                         session.provider,
+                        session.environment,
                         session.root,
                         session.timeframe,
                         session.market_data_source
@@ -1470,8 +1471,8 @@ fn paper_trading_detail_lines(session: &StoredPaperTradingSession) -> Vec<Line<'
         Line::from(format!("Session #{}", session.id))
             .style(Style::default().fg(Color::Yellow).bold()),
         Line::from(format!(
-            "Status: {} | Provider: {} | Source: {}",
-            session.status, session.provider, session.market_data_source
+            "Status: {} | Provider: {} | Environment: {} | Source: {}",
+            session.status, session.provider, session.environment, session.market_data_source
         )),
         Line::from(format!(
             "Strategy: {} | Signature: {}",

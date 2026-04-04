@@ -6,7 +6,7 @@ use tradebot_backtest::BacktestReport;
 use tradebot_domain::{
     Bar, ContractRoot, InstrumentId, NotificationMessage, NotificationReceipt,
     PaperTradingEventLevel, PaperTradingProvider, PaperTradingSessionStatus, SignalCardPayload,
-    SimulationSettings, Timeframe,
+    SimulationSettings, Timeframe, TradingEnvironment,
 };
 use tradebot_engine::{HistoricalDataRequest, HistoricalDataSource};
 
@@ -167,6 +167,7 @@ pub struct StoredPaperTradingSession {
     pub updated_at: String,
     pub status: PaperTradingSessionStatus,
     pub provider: PaperTradingProvider,
+    pub environment: TradingEnvironment,
     pub market_data_source: String,
     pub strategy_name: String,
     pub strategy_signature: String,
@@ -188,6 +189,7 @@ pub struct StoredPaperTradingSession {
 pub struct PaperTradingSessionRecord {
     pub status: PaperTradingSessionStatus,
     pub provider: PaperTradingProvider,
+    pub environment: TradingEnvironment,
     pub market_data_source: String,
     pub strategy_name: String,
     pub strategy_signature: String,
@@ -1045,18 +1047,19 @@ impl SqliteRepository {
         self.connection.execute(
             r#"
             INSERT INTO paper_trading_sessions (
-                created_at, updated_at, status, provider, market_data_source,
+                created_at, updated_at, status, provider, environment, market_data_source,
                 strategy_name, strategy_signature, strategy_config_json, simulation_settings_json,
                 optimization_mode, optimization_objective, root, timeframe,
                 selected_recorded_at, selected_test_start_at, selected_test_end_at,
                 started_at, stopped_at, latest_error
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
             "#,
             params![
                 created_at,
                 updated_at,
                 record.status.as_str(),
                 record.provider.as_str(),
+                record.environment.as_str(),
                 record.market_data_source,
                 record.strategy_name,
                 record.strategy_signature,
@@ -1087,7 +1090,7 @@ impl SqliteRepository {
         let mut statement = self.connection.prepare(
             r#"
             SELECT
-                id, created_at, updated_at, status, provider, market_data_source,
+                id, created_at, updated_at, status, provider, environment, market_data_source,
                 strategy_name, strategy_signature, strategy_config_json, simulation_settings_json,
                 optimization_mode, optimization_objective, root, timeframe,
                 selected_recorded_at, selected_test_start_at, selected_test_end_at,
@@ -1102,6 +1105,7 @@ impl SqliteRepository {
             .query_map(params![limit as i64], |row| {
                 let status = parse_paper_trading_session_status(&row.get::<_, String>(3)?)?;
                 let provider = parse_paper_trading_provider(&row.get::<_, String>(4)?)?;
+                let environment = parse_trading_environment(&row.get::<_, String>(5)?)?;
 
                 Ok(StoredPaperTradingSession {
                     id: row.get(0)?,
@@ -1109,21 +1113,22 @@ impl SqliteRepository {
                     updated_at: row.get(2)?,
                     status,
                     provider,
-                    market_data_source: row.get(5)?,
-                    strategy_name: row.get(6)?,
-                    strategy_signature: row.get(7)?,
-                    strategy_config_json: row.get(8)?,
-                    simulation_settings_json: row.get(9)?,
-                    optimization_mode: row.get(10)?,
-                    optimization_objective: row.get(11)?,
-                    root: row.get(12)?,
-                    timeframe: row.get(13)?,
-                    selected_recorded_at: row.get(14)?,
-                    selected_test_start_at: row.get(15)?,
-                    selected_test_end_at: row.get(16)?,
-                    started_at: row.get(17)?,
-                    stopped_at: row.get(18)?,
-                    latest_error: row.get(19)?,
+                    environment,
+                    market_data_source: row.get(6)?,
+                    strategy_name: row.get(7)?,
+                    strategy_signature: row.get(8)?,
+                    strategy_config_json: row.get(9)?,
+                    simulation_settings_json: row.get(10)?,
+                    optimization_mode: row.get(11)?,
+                    optimization_objective: row.get(12)?,
+                    root: row.get(13)?,
+                    timeframe: row.get(14)?,
+                    selected_recorded_at: row.get(15)?,
+                    selected_test_start_at: row.get(16)?,
+                    selected_test_end_at: row.get(17)?,
+                    started_at: row.get(18)?,
+                    stopped_at: row.get(19)?,
+                    latest_error: row.get(20)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()
@@ -1138,7 +1143,7 @@ impl SqliteRepository {
             .query_row(
                 r#"
                 SELECT
-                    id, created_at, updated_at, status, provider, market_data_source,
+                    id, created_at, updated_at, status, provider, environment, market_data_source,
                     strategy_name, strategy_signature, strategy_config_json, simulation_settings_json,
                     optimization_mode, optimization_objective, root, timeframe,
                     selected_recorded_at, selected_test_start_at, selected_test_end_at,
@@ -1150,6 +1155,7 @@ impl SqliteRepository {
                 |row| {
                     let status = parse_paper_trading_session_status(&row.get::<_, String>(3)?)?;
                     let provider = parse_paper_trading_provider(&row.get::<_, String>(4)?)?;
+                    let environment = parse_trading_environment(&row.get::<_, String>(5)?)?;
 
                     Ok(StoredPaperTradingSession {
                         id: row.get(0)?,
@@ -1157,21 +1163,22 @@ impl SqliteRepository {
                         updated_at: row.get(2)?,
                         status,
                         provider,
-                        market_data_source: row.get(5)?,
-                        strategy_name: row.get(6)?,
-                        strategy_signature: row.get(7)?,
-                        strategy_config_json: row.get(8)?,
-                        simulation_settings_json: row.get(9)?,
-                        optimization_mode: row.get(10)?,
-                        optimization_objective: row.get(11)?,
-                        root: row.get(12)?,
-                        timeframe: row.get(13)?,
-                        selected_recorded_at: row.get(14)?,
-                        selected_test_start_at: row.get(15)?,
-                        selected_test_end_at: row.get(16)?,
-                        started_at: row.get(17)?,
-                        stopped_at: row.get(18)?,
-                        latest_error: row.get(19)?,
+                        environment,
+                        market_data_source: row.get(6)?,
+                        strategy_name: row.get(7)?,
+                        strategy_signature: row.get(8)?,
+                        strategy_config_json: row.get(9)?,
+                        simulation_settings_json: row.get(10)?,
+                        optimization_mode: row.get(11)?,
+                        optimization_objective: row.get(12)?,
+                        root: row.get(13)?,
+                        timeframe: row.get(14)?,
+                        selected_recorded_at: row.get(15)?,
+                        selected_test_start_at: row.get(16)?,
+                        selected_test_end_at: row.get(17)?,
+                        started_at: row.get(18)?,
+                        stopped_at: row.get(19)?,
+                        latest_error: row.get(20)?,
                     })
                 },
             )
@@ -1577,6 +1584,7 @@ impl SqliteRepository {
                 updated_at TEXT NOT NULL,
                 status TEXT NOT NULL,
                 provider TEXT NOT NULL,
+                environment TEXT NOT NULL DEFAULT 'paper',
                 market_data_source TEXT NOT NULL,
                 strategy_name TEXT NOT NULL,
                 strategy_signature TEXT NOT NULL,
@@ -1629,6 +1637,7 @@ impl SqliteRepository {
             "#,
             [],
         )?;
+        self.ensure_paper_trading_session_column("environment", "TEXT NOT NULL DEFAULT 'paper'")?;
 
         Ok(())
     }
@@ -1692,6 +1701,30 @@ impl SqliteRepository {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(columns.iter().any(|column| column == column_name))
     }
+
+    fn ensure_paper_trading_session_column(
+        &self,
+        column_name: &str,
+        sql_fragment: &str,
+    ) -> Result<()> {
+        if self.paper_trading_session_has_column(column_name)? {
+            return Ok(());
+        }
+
+        self.connection.execute(
+            &format!("ALTER TABLE paper_trading_sessions ADD COLUMN {column_name} {sql_fragment}"),
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn paper_trading_session_has_column(&self, column_name: &str) -> Result<bool> {
+        let mut statement = self.connection.prepare("PRAGMA table_info(paper_trading_sessions)")?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(columns.iter().any(|column| column == column_name))
+    }
 }
 
 fn to_sql_error(error: chrono::ParseError) -> rusqlite::Error {
@@ -1699,6 +1732,16 @@ fn to_sql_error(error: chrono::ParseError) -> rusqlite::Error {
 }
 
 fn parse_paper_trading_provider(value: &str) -> rusqlite::Result<PaperTradingProvider> {
+    value.parse().map_err(|error: String| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        )
+    })
+}
+
+fn parse_trading_environment(value: &str) -> rusqlite::Result<TradingEnvironment> {
     value.parse().map_err(|error: String| {
         rusqlite::Error::FromSqlConversionFailure(
             0,
@@ -1742,7 +1785,7 @@ mod tests {
         Bar, ContractId, ContractMonth, ContractRoot, DeliveryChannel, InstrumentId,
         NotificationMessage, NotificationReceipt, PaperTradingEventLevel, PaperTradingProvider,
         PaperTradingSessionStatus, PositionSide, RiskSnapshot, SignalCardPayload, SignalSide,
-        SimulationSettings, Timeframe,
+        SimulationSettings, Timeframe, TradingEnvironment,
     };
     use tradebot_engine::HistoricalDataRequest;
 
@@ -2156,6 +2199,7 @@ mod tests {
             .create_paper_trading_session(&PaperTradingSessionRecord {
                 status: PaperTradingSessionStatus::PendingConfiguration,
                 provider: PaperTradingProvider::Unspecified,
+                environment: TradingEnvironment::Paper,
                 market_data_source: "databento_historical".to_string(),
                 strategy_name: "moving_average_crossover".to_string(),
                 strategy_signature: "signature-one".to_string(),
@@ -2173,6 +2217,7 @@ mod tests {
 
         assert_eq!(created.status, PaperTradingSessionStatus::PendingConfiguration);
         assert_eq!(created.provider, PaperTradingProvider::Unspecified);
+        assert_eq!(created.environment, TradingEnvironment::Paper);
         assert_eq!(created.market_data_source, "databento_historical");
 
         let updated = repository
@@ -2196,6 +2241,7 @@ mod tests {
             .create_paper_trading_session(&PaperTradingSessionRecord {
                 status: PaperTradingSessionStatus::Configured,
                 provider: PaperTradingProvider::TopstepX,
+                environment: TradingEnvironment::Evaluation,
                 market_data_source: "preferred".to_string(),
                 strategy_name: "fair_value_gap".to_string(),
                 strategy_signature: "signature-two".to_string(),
@@ -2234,5 +2280,6 @@ mod tests {
         assert_eq!(events[1].level, PaperTradingEventLevel::Info);
         assert_eq!(snapshot.paper_trading_sessions.len(), 1);
         assert_eq!(snapshot.paper_trading_sessions[0].id, session.id);
+        assert_eq!(snapshot.paper_trading_sessions[0].environment, TradingEnvironment::Evaluation);
     }
 }

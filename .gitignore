@@ -1,4 +1,5 @@
 /target
+.omx/
 .venv/
 .env
 .env.local

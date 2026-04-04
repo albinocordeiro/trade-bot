@@ -16,7 +16,10 @@ pub use notifications::{
     DeliveryChannel, NotificationMedia, NotificationMessage, NotificationReceipt, SignalCardPayload,
 };
 pub use orders::{OrderIntent, OrderSide, OrderType};
-pub use paper_trading::{PaperTradingEventLevel, PaperTradingProvider, PaperTradingSessionStatus};
+pub use paper_trading::{
+    PaperTradingEnvironment, PaperTradingEventLevel, PaperTradingProvider,
+    PaperTradingSessionStatus, TradingEnvironment, TradingProvider,
+};
 pub use positions::{PaperPosition, PositionSide};
 pub use risk::{PropRuleSettings, RiskSnapshot};
 pub use signals::{Signal, SignalSide, StrategyDecision, TradeRecommendation};

@@ -85,7 +85,7 @@ impl PaperTradingState {
 mod tests {
     use super::{PaperTradingAction, PaperTradingState};
     use crossterm::event::KeyCode;
-    use tradebot_domain::{PaperTradingProvider, PaperTradingSessionStatus};
+    use tradebot_domain::{PaperTradingProvider, PaperTradingSessionStatus, TradingEnvironment};
     use tradebot_storage::StoredPaperTradingSession;
 
     fn session(id: i64, status: PaperTradingSessionStatus) -> StoredPaperTradingSession {
@@ -95,6 +95,7 @@ mod tests {
             updated_at: "2026-03-29T00:00:00Z".to_string(),
             status,
             provider: PaperTradingProvider::TopstepX,
+            environment: TradingEnvironment::Evaluation,
             market_data_source: "preferred".to_string(),
             strategy_name: "moving_average_crossover".to_string(),
             strategy_signature: format!("signature-{id}"),

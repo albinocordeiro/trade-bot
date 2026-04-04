@@ -7,6 +7,7 @@ use std::{
 };
 use tradebot_domain::{
     ContractRoot, PaperTradingProvider, PropRuleSettings, ReplayExecutionMode, SimulationSettings,
+    TradingEnvironment,
 };
 use tradebot_strategy_sdk::{
     CURRENT_STRATEGY_MANIFEST_VERSION, FAIR_VALUE_GAP_STRATEGY_KIND, FairValueGapConfig,
@@ -21,6 +22,7 @@ pub struct AppConfig {
     pub storage: StorageConfig,
     pub market_data: MarketDataConfig,
     pub databento: DatabentoConfig,
+    pub ibkr: IbkrConfig,
     pub paper_trading: PaperTradingConfig,
     pub strategy: StrategyConfig,
     pub risk: RiskConfig,
@@ -79,6 +81,10 @@ impl AppConfig {
         self.paper_trading.default_provider
     }
 
+    pub fn default_paper_trading_environment(&self) -> TradingEnvironment {
+        self.paper_trading.default_environment
+    }
+
     pub fn paper_trading_market_data_source(&self) -> &str {
         self.paper_trading
             .market_data_source
@@ -86,6 +92,11 @@ impl AppConfig {
             .unwrap_or(&self.market_data.preferred_source)
     }
 
+    pub fn ibkr_config(&self) -> &IbkrConfig {
+        &self.ibkr
+    }
+
+    #[cfg(test)]
     pub fn fair_value_gap_config(&self) -> Result<FairValueGapConfig> {
         if self.strategy.manifest.kind != FAIR_VALUE_GAP_STRATEGY_KIND {
             return Err(anyhow!(
@@ -105,6 +116,7 @@ impl Default for AppConfig {
             storage: StorageConfig::default(),
             market_data: MarketDataConfig::default(),
             databento: DatabentoConfig::default(),
+            ibkr: IbkrConfig::default(),
             paper_trading: PaperTradingConfig::default(),
             strategy: StrategyConfig::default(),
             risk: RiskConfig::default(),
@@ -166,14 +178,43 @@ impl Default for DatabentoConfig {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
+pub struct IbkrConfig {
+    pub gateway_base_url: String,
+    pub account_id: Option<String>,
+    pub operator_id: String,
+    pub accept_invalid_tls: bool,
+    pub request_timeout_seconds: u64,
+    pub compete_brokerage_session: bool,
+}
+
+impl Default for IbkrConfig {
+    fn default() -> Self {
+        Self {
+            gateway_base_url: "https://localhost:5000/v1/api".to_string(),
+            account_id: None,
+            operator_id: "tradebot".to_string(),
+            accept_invalid_tls: true,
+            request_timeout_seconds: 10,
+            compete_brokerage_session: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
 pub struct PaperTradingConfig {
     pub default_provider: PaperTradingProvider,
+    pub default_environment: TradingEnvironment,
     pub market_data_source: Option<String>,
 }
 
 impl Default for PaperTradingConfig {
     fn default() -> Self {
-        Self { default_provider: PaperTradingProvider::Unspecified, market_data_source: None }
+        Self {
+            default_provider: PaperTradingProvider::Unspecified,
+            default_environment: TradingEnvironment::Paper,
+            market_data_source: None,
+        }
     }
 }
 
@@ -561,7 +602,7 @@ mod tests {
     use super::{AppConfig, SecretConfig};
     use chrono::NaiveTime;
     use std::collections::HashMap;
-    use tradebot_domain::PaperTradingProvider;
+    use tradebot_domain::{PaperTradingProvider, TradingEnvironment};
     use tradebot_strategy_sdk::{
         FAIR_VALUE_GAP_STRATEGY_KIND, FairValueGapConfig, FairValueGapEntryModel,
         MOVING_AVERAGE_CROSSOVER_STRATEGY_KIND, MovingAverageCrossoverConfig,
@@ -583,8 +624,17 @@ mod tests {
             mes_continuous_symbol = "MES.c.0"
             mnq_continuous_symbol = "MNQ.c.0"
 
+            [ibkr]
+            gateway_base_url = "https://localhost:5001/v1/api"
+            account_id = "DU1111111"
+            operator_id = "desk-ops"
+            accept_invalid_tls = false
+            request_timeout_seconds = 25
+            compete_brokerage_session = true
+
             [paper_trading]
             default_provider = "topstepx"
+            default_environment = "live"
             market_data_source = "databento_live"
 
             [strategy]
@@ -610,7 +660,14 @@ mod tests {
 
         assert_eq!(config.storage.database_path.to_string_lossy(), "/tmp/custom.sqlite");
         assert_eq!(config.market_data.preferred_source, "databento_csv");
+        assert_eq!(config.ibkr.gateway_base_url, "https://localhost:5001/v1/api");
+        assert_eq!(config.ibkr.account_id.as_deref(), Some("DU1111111"));
+        assert_eq!(config.ibkr.operator_id, "desk-ops");
+        assert!(!config.ibkr.accept_invalid_tls);
+        assert_eq!(config.ibkr.request_timeout_seconds, 25);
+        assert!(config.ibkr.compete_brokerage_session);
         assert_eq!(config.default_paper_trading_provider(), PaperTradingProvider::TopstepX);
+        assert_eq!(config.default_paper_trading_environment(), TradingEnvironment::Live);
         assert_eq!(config.paper_trading_market_data_source(), "databento_live");
         let strategy_config = config.fair_value_gap_config().unwrap();
 
@@ -642,6 +699,25 @@ mod tests {
             config.fair_value_gap_config().unwrap().entry_model,
             FairValueGapEntryModel::PrimaryRespectSecondaryInverseContinuation
         );
+    }
+
+    #[test]
+    fn parses_ibkr_and_evaluation_paper_trading_defaults() {
+        let config = toml::from_str::<AppConfig>(
+            r#"
+            [ibkr]
+            account_id = "DU7654321"
+
+            [paper_trading]
+            default_provider = "ibkr"
+            default_environment = "evaluation"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.ibkr.account_id.as_deref(), Some("DU7654321"));
+        assert_eq!(config.default_paper_trading_provider(), PaperTradingProvider::Ibkr);
+        assert_eq!(config.default_paper_trading_environment(), TradingEnvironment::Evaluation);
     }
 
     #[test]

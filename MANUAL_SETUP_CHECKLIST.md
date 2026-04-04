@@ -1,6 +1,6 @@
 # Manual Setup Checklist
 
-Use this checklist for the current phase-1 scope of the trading bot: backtesting, paper/forward testing, and live signal delivery. Live order execution is intentionally out of scope for now.
+Use this checklist for the current phase-1 scope of the trading bot: backtesting, paper/forward testing, and live signal delivery. For the current IBKR paper-account path, also read [IBKR_SETUP.md](IBKR_SETUP.md).
 
 ## Databento
 
@@ -12,14 +12,14 @@ Use this checklist for the current phase-1 scope of the trading bot: backtesting
 
 ## Local Config
 
-- [ ] Copy [`.env.example`](/Users/albinocordeiro/Code/trade-bot/.env.example) to `.env`.
+- [ ] Copy [`.env.example`](.env.example) to `.env`.
 
 ```bash
 cp .env.example .env
 ```
 
 - [ ] Set `DATABENTO_API_KEY` in `.env`.
-- [ ] Copy [`tradebot.toml.example`](/Users/albinocordeiro/Code/trade-bot/tradebot.toml.example) to `tradebot.toml`.
+- [ ] Copy [`tradebot.toml.example`](tradebot.toml.example) to `tradebot.toml`.
 
 ```bash
 cp tradebot.toml.example tradebot.toml
@@ -82,6 +82,19 @@ cargo run -p tradebot-app -- --database /tmp/tradebot.sqlite demo
 - [ ] Review Alpha's current [prohibited trading practices](https://help.alpha-futures.com/en/articles/9508585-prohibited-trading-practices).
 - [ ] Treat Alpha as signal/manual-only unless their policy changes.
 - [ ] Keep TopstepX and Alpha credentials separate from research, alerting, and local development config.
+
+## IBKR Paper Trading
+
+- [ ] Confirm you want to use the current local IBKR Client Portal Gateway path rather than a future OAuth/API-key integration.
+- [ ] Install and launch the IBKR Client Portal Gateway on the same machine as the app.
+- [ ] Confirm you can sign into the gateway with your paper-trading username.
+- [ ] Confirm your gateway session is paper mode, not live mode.
+- [ ] Copy the `[ibkr]` section from [`tradebot.toml.example`](tradebot.toml.example) into `tradebot.toml`.
+- [ ] Set `[paper_trading] default_provider = "ibkr"` and `default_environment = "paper"` if IBKR is your default path.
+- [ ] Run `paper start` for a stored session and confirm the account snapshot loads.
+- [ ] Run `paper bars` and confirm IBKR market data returns real bars for the selected root.
+- [ ] Run `paper order` once with a small paper quantity before relying on the autonomous runtime.
+- [ ] Start `paper run` only after confirming the IBKR paper account is flat for the selected root.
 
 ## Operating Assumptions
 

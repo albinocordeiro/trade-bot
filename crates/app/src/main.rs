@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod env_runtime;
 mod optimizer_strategy;
+mod paper_runtime;
 
 use anyhow::Result;
 use clap::Parser;

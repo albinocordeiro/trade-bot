@@ -1,15 +1,18 @@
 use crate::{
-    cli::{CliPaperProvider, Command, PaperCommand},
+    cli::{CliTradingProvider, Command, PaperCommand},
     config::AppConfig,
     optimizer_strategy,
+    paper_runtime::{BrokerOrderReceipt, LivePaperBroker, LivePaperRuntime},
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, VecDeque},
     fs,
     path::PathBuf,
+    thread,
+    time::Duration,
     time::Instant,
 };
 use tradebot_backtest::{
@@ -20,17 +23,22 @@ use tradebot_data::{
     DatabentoHistoricalApi, DatabentoHistoricalSource, DatabentoImportRequest, ImportedBar,
 };
 use tradebot_domain::{
-    Bar, ContractRoot, DeliveryChannel, PaperTradingEventLevel, PaperTradingProvider,
+    Bar, ContractRoot, DeliveryChannel, OrderSide, PaperTradingEventLevel,
     PaperTradingSessionStatus, ReplayExecutionMode, RiskSnapshot, SimulationSettings, Timeframe,
+    TradingEnvironment, TradingProvider,
 };
 use tradebot_engine::{
-    HistoricalDataRequest, NotificationSender, QuarterlyRollPolicy, SignalPipeline,
-    StaticPropRuleGuard,
+    HistoricalDataRequest, LiveDataRequest, LiveDataSource, NotificationSender,
+    QuarterlyRollPolicy, SignalPipeline, StaticPropRuleGuard,
 };
-use tradebot_execution::{AlertExecutionSink, TelegramSender, TwilioSmsSender};
+use tradebot_execution::{
+    AlertExecutionSink, IbkrGatewayConfig, IbkrOrderSubmission, IbkrTradingSession, TelegramSender,
+    TradingAccountSnapshot, TradingSession, TwilioSmsSender, trading_provider_descriptor,
+};
 use tradebot_storage::{
     BacktestRunMetadata, OptimizedStrategyResultRecord, OptimizerGenerationRecord,
     PaperTradingSessionRecord, SqliteRepository, StoredMarketBar, StoredOptimizedStrategyResult,
+    StoredPaperTradingSession,
 };
 use tradebot_strategy_sdk::{Strategy, StrategyManifest, StrategyRegistry};
 use tradebot_tui::{
@@ -218,22 +226,27 @@ fn run_paper_command(
     repository: &SqliteRepository,
 ) -> Result<()> {
     match command {
-        PaperCommand::Create { strategy_signature, provider } => {
+        PaperCommand::Create { strategy_signature, provider, environment } => {
             let provider = provider
-                .map(paper_provider_from_cli)
+                .map(trading_provider_from_cli)
                 .unwrap_or_else(|| config.default_paper_trading_provider());
+            let environment = environment
+                .map(TradingEnvironment::from)
+                .unwrap_or_else(|| config.default_paper_trading_environment());
             let session = create_paper_trading_session_from_signature(
                 repository,
                 config,
                 &strategy_signature,
                 provider,
+                environment,
                 "cli_signature",
             )?;
             println!(
-                "paper session {} created: status={} provider={} strategy={} root={} timeframe={}",
+                "paper session {} created: status={} provider={} environment={} strategy={} root={} timeframe={}",
                 session.id,
                 session.status,
                 session.provider,
+                session.environment,
                 session.strategy_name,
                 session.root,
                 session.timeframe
@@ -249,10 +262,11 @@ fn run_paper_command(
 
             for session in sessions {
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     session.id,
                     session.status,
                     session.provider,
+                    session.environment,
                     session.strategy_name,
                     session.root,
                     session.created_at
@@ -273,6 +287,7 @@ fn run_paper_command(
             println!("session_id={}", session.id);
             println!("status={}", session.status);
             println!("provider={}", session.provider);
+            println!("environment={}", session.environment);
             println!("strategy_name={}", session.strategy_name);
             println!("strategy_signature={}", session.strategy_signature);
             println!("root={} timeframe={}", session.root, session.timeframe);
@@ -294,7 +309,80 @@ fn run_paper_command(
                     println!("  [{}] {} {}", event.recorded_at, event.level, event.message);
                 }
             }
+            if let Some(snapshot) = load_provider_account_snapshot(config, &session)? {
+                print_account_snapshot(&snapshot);
+            }
             Ok(())
+        }
+        PaperCommand::Start { session_id } => {
+            let session = start_paper_trading_session(repository, config, session_id)?;
+            println!(
+                "paper session {} updated: status={} provider={} environment={}",
+                session.id, session.status, session.provider, session.environment
+            );
+            Ok(())
+        }
+        PaperCommand::Order { session_id, side, quantity } => {
+            let submission = place_paper_trading_order(
+                repository,
+                config,
+                session_id,
+                OrderSide::from(side),
+                quantity,
+            )?;
+            println!(
+                "paper order submitted: session_id={} account_id={} contract={} side={:?} quantity={} order_id={} status={}",
+                session_id,
+                submission.account_id,
+                submission.contract,
+                submission.side,
+                submission.quantity,
+                submission.order_id,
+                submission.order_status.as_deref().unwrap_or("unknown")
+            );
+            if !submission.warnings.is_empty() {
+                println!("warnings:");
+                for warning in &submission.warnings {
+                    println!("  {warning}");
+                }
+            }
+            Ok(())
+        }
+        PaperCommand::Bars { session_id, timeframe, limit } => {
+            let session = load_required_paper_session(repository, session_id)?;
+            let bars =
+                load_provider_recent_bars(config, &session, Timeframe::from(timeframe), limit)?;
+            println!(
+                "paper bars: session_id={} provider={} environment={} root={} timeframe={} count={}",
+                session.id,
+                session.provider,
+                session.environment,
+                session.root,
+                Timeframe::from(timeframe).label(),
+                bars.len()
+            );
+            for bar in bars {
+                println!(
+                    "{}\to={:.2}\th={:.2}\tl={:.2}\tc={:.2}\tv={}",
+                    bar.timestamp.to_rfc3339(),
+                    bar.open,
+                    bar.high,
+                    bar.low,
+                    bar.close,
+                    bar.volume
+                );
+            }
+            Ok(())
+        }
+        PaperCommand::Run { session_id, poll_seconds, bootstrap_bars, max_polls } => {
+            run_paper_trading_runtime(
+                repository,
+                config,
+                session_id,
+                poll_seconds,
+                bootstrap_bars,
+                max_polls,
+            )
         }
         PaperCommand::Stop { session_id } => {
             let session = stop_paper_trading_session(repository, session_id)?;
@@ -309,11 +397,8 @@ fn run_paper_command(
     }
 }
 
-fn paper_provider_from_cli(value: CliPaperProvider) -> PaperTradingProvider {
-    match value {
-        CliPaperProvider::Unspecified => PaperTradingProvider::Unspecified,
-        CliPaperProvider::Topstepx => PaperTradingProvider::TopstepX,
-    }
+fn trading_provider_from_cli(value: CliTradingProvider) -> TradingProvider {
+    TradingProvider::from(value)
 }
 
 fn run_demo(config: &AppConfig, repository: &SqliteRepository) -> Result<()> {
@@ -525,7 +610,8 @@ fn create_paper_trading_session_from_signature(
     repository: &SqliteRepository,
     config: &AppConfig,
     strategy_signature: &str,
-    provider: PaperTradingProvider,
+    provider: TradingProvider,
+    environment: TradingEnvironment,
     creation_source: &str,
 ) -> Result<tradebot_storage::StoredPaperTradingSession> {
     let Some(entry) = repository.load_optimized_strategy_result_by_signature(strategy_signature)?
@@ -538,6 +624,7 @@ fn create_paper_trading_session_from_signature(
         config,
         &entry,
         provider,
+        environment,
         creation_source,
     )
 }
@@ -546,12 +633,15 @@ fn create_paper_trading_session_from_optimized_strategy(
     repository: &SqliteRepository,
     config: &AppConfig,
     entry: &StoredOptimizedStrategyResult,
-    provider: PaperTradingProvider,
+    provider: TradingProvider,
+    environment: TradingEnvironment,
     creation_source: &str,
 ) -> Result<tradebot_storage::StoredPaperTradingSession> {
+    validate_provider_environment(provider, environment)?;
+
     // Store the exact optimized manifest/settings snapshot so future live execution does not need
     // to rediscover or recompute the strategy that the operator selected.
-    let status = if provider == PaperTradingProvider::Unspecified {
+    let status = if provider == TradingProvider::Unspecified {
         PaperTradingSessionStatus::PendingConfiguration
     } else {
         PaperTradingSessionStatus::Configured
@@ -559,6 +649,7 @@ fn create_paper_trading_session_from_optimized_strategy(
     let session = repository.create_paper_trading_session(&PaperTradingSessionRecord {
         status,
         provider,
+        environment,
         market_data_source: config.paper_trading_market_data_source().to_string(),
         strategy_name: entry.strategy_name.clone(),
         strategy_signature: entry.strategy_signature.clone(),
@@ -578,7 +669,12 @@ fn create_paper_trading_session_from_optimized_strategy(
             "Paper session created from {creation_source}; choose a broker provider before starting live execution."
         )
     } else {
-        format!("Paper session created from {creation_source} with provider {}.", provider.as_str())
+        let descriptor = trading_provider_descriptor(provider);
+        format!(
+            "Paper session created from {creation_source} with {} in the {} environment.",
+            descriptor.display_name,
+            environment.as_str()
+        )
     };
     repository.record_paper_trading_session_event(
         session.id,
@@ -587,6 +683,452 @@ fn create_paper_trading_session_from_optimized_strategy(
     )?;
 
     Ok(session)
+}
+
+fn validate_provider_environment(
+    provider: TradingProvider,
+    environment: TradingEnvironment,
+) -> Result<()> {
+    if provider == TradingProvider::Unspecified {
+        return Ok(());
+    }
+
+    let descriptor = trading_provider_descriptor(provider);
+    if descriptor.supports_environment(environment) {
+        return Ok(());
+    }
+
+    bail!(
+        "{} does not support the {} environment in the current provider registry",
+        descriptor.display_name,
+        environment.as_str()
+    )
+}
+
+fn start_paper_trading_session(
+    repository: &SqliteRepository,
+    config: &AppConfig,
+    session_id: i64,
+) -> Result<tradebot_storage::StoredPaperTradingSession> {
+    let Some(session) = repository.load_paper_trading_session(session_id)? else {
+        bail!("paper session {session_id} was not found");
+    };
+
+    let start_result = match load_provider_account_snapshot(config, &session) {
+        Ok(Some(snapshot)) => {
+            let updated = repository.update_paper_trading_session_status(
+                session_id,
+                PaperTradingSessionStatus::Running,
+                None,
+            )?;
+            let Some(updated) = updated else {
+                bail!("paper session {session_id} disappeared during start");
+            };
+            repository.record_paper_trading_session_event(
+                session_id,
+                PaperTradingEventLevel::Info,
+                &format_account_snapshot_event(&snapshot),
+            )?;
+            Ok(updated)
+        }
+        Ok(None) => bail!(
+            "provider '{}' is not startable yet; implement its adapter before starting sessions",
+            session.provider
+        ),
+        Err(error) => {
+            let message = error.to_string();
+            repository.update_paper_trading_session_status(
+                session_id,
+                PaperTradingSessionStatus::Failed,
+                Some(&message),
+            )?;
+            repository.record_paper_trading_session_event(
+                session_id,
+                PaperTradingEventLevel::Error,
+                &format!("Session start failed: {message}"),
+            )?;
+            Err(error)
+        }
+    }?;
+
+    Ok(start_result)
+}
+
+fn load_provider_account_snapshot(
+    config: &AppConfig,
+    session: &StoredPaperTradingSession,
+) -> Result<Option<TradingAccountSnapshot>> {
+    match session.provider {
+        TradingProvider::Ibkr => {
+            let mut trading_session =
+                IbkrTradingSession::new(build_ibkr_gateway_config(config), session.environment)?;
+            let snapshot = trading_session.sync_account()?;
+            Ok(Some(snapshot))
+        }
+        TradingProvider::TopstepX | TradingProvider::Unspecified => Ok(None),
+    }
+}
+
+fn load_provider_recent_bars(
+    config: &AppConfig,
+    session: &StoredPaperTradingSession,
+    timeframe: Timeframe,
+    limit: usize,
+) -> Result<Vec<Bar>> {
+    let root = parse_paper_session_root(session)?;
+    let request = LiveDataRequest { root, timeframe, limit };
+
+    match session.provider {
+        TradingProvider::Ibkr => {
+            let trading_session =
+                IbkrTradingSession::new(build_ibkr_gateway_config(config), session.environment)?;
+            trading_session.latest_bars(&request)
+        }
+        TradingProvider::TopstepX | TradingProvider::Unspecified => {
+            bail!("provider '{}' does not support broker-backed bar polling yet", session.provider)
+        }
+    }
+}
+
+fn build_ibkr_gateway_config(config: &AppConfig) -> IbkrGatewayConfig {
+    let ibkr = config.ibkr_config();
+    IbkrGatewayConfig {
+        base_url: ibkr.gateway_base_url.clone(),
+        account_id: ibkr.account_id.clone(),
+        operator_id: ibkr.operator_id.clone(),
+        roll_days_before_expiry: config.strategy.roll_days_before_expiry,
+        accept_invalid_tls: ibkr.accept_invalid_tls,
+        request_timeout_seconds: ibkr.request_timeout_seconds,
+        compete_brokerage_session: ibkr.compete_brokerage_session,
+    }
+}
+
+impl LivePaperBroker for IbkrTradingSession {
+    fn sync_account_snapshot(&mut self) -> Result<TradingAccountSnapshot> {
+        self.sync_account()
+    }
+
+    fn submit_market_order(
+        &mut self,
+        contract: tradebot_domain::ContractId,
+        side: OrderSide,
+        quantity: i32,
+    ) -> Result<BrokerOrderReceipt> {
+        let submission = self.submit_market_order(contract, side, quantity)?;
+        Ok(BrokerOrderReceipt {
+            contract: submission.contract,
+            side: submission.side,
+            quantity: submission.quantity,
+            provider_order_id: Some(submission.order_id),
+            status: submission.order_status,
+            note: submission.warnings.join(" | "),
+        })
+    }
+}
+
+fn run_paper_trading_runtime(
+    repository: &SqliteRepository,
+    config: &AppConfig,
+    session_id: i64,
+    poll_seconds: u64,
+    bootstrap_bars: usize,
+    max_polls: Option<usize>,
+) -> Result<()> {
+    let session = start_paper_trading_session(repository, config, session_id)?;
+    if session.provider != TradingProvider::Ibkr {
+        bail!(
+            "paper runtime is only implemented for ibkr sessions right now, found '{}'",
+            session.provider
+        );
+    }
+    if session.environment != TradingEnvironment::Paper {
+        bail!(
+            "paper runtime currently supports only the ibkr paper environment, found '{}'",
+            session.environment
+        );
+    }
+
+    let root = parse_paper_session_root(&session)?;
+    let timeframe = parse_paper_session_timeframe(&session)?;
+    let strategy_manifest = load_session_strategy_manifest(&session)?;
+    let simulation_settings =
+        serde_json::from_str::<SimulationSettings>(&session.simulation_settings_json)
+            .with_context(|| {
+                format!("paper session {} has invalid simulation settings JSON", session.id)
+            })?;
+    let mut broker =
+        IbkrTradingSession::new(build_ibkr_gateway_config(config), session.environment)?;
+    ensure_runtime_starts_flat(root, &broker.sync_account_snapshot()?)?;
+
+    let mut runtime = LivePaperRuntime::from_manifest(
+        &strategy_manifest,
+        root,
+        timeframe,
+        bootstrap_bars,
+        config.strategy.roll_days_before_expiry,
+        simulation_settings,
+        config.prop_rule_settings(),
+        configured_delivery_channels(config),
+        config.prop_rule_settings().manual_ack_required,
+    )?;
+    let bootstrap = runtime.bootstrap(&mut broker)?;
+    let bootstrap_message = format!(
+        "Live paper runtime bootstrapped with {} historical {} bars; frontier={}",
+        bootstrap.warmed_bars,
+        timeframe.label(),
+        bootstrap
+            .last_processed_closed_bar
+            .map(|timestamp| timestamp.to_rfc3339())
+            .unwrap_or_else(|| "n/a".to_string())
+    );
+    repository.record_paper_trading_session_event(
+        session.id,
+        PaperTradingEventLevel::Info,
+        &bootstrap_message,
+    )?;
+    println!("{bootstrap_message}");
+
+    let poll_limit = max_polls.unwrap_or(usize::MAX);
+    let mut polls_completed = 0usize;
+    loop {
+        if polls_completed >= poll_limit {
+            break;
+        }
+
+        let summary = match runtime.poll_once(&mut broker) {
+            Ok(summary) => summary,
+            Err(error) => {
+                let message = format!("Live paper runtime failed: {error}");
+                repository.update_paper_trading_session_status(
+                    session.id,
+                    PaperTradingSessionStatus::Failed,
+                    Some(&message),
+                )?;
+                repository.record_paper_trading_session_event(
+                    session.id,
+                    PaperTradingEventLevel::Error,
+                    &message,
+                )?;
+                return Err(error);
+            }
+        };
+
+        if summary.processed_bars > 0 || !summary.notes.is_empty() {
+            let poll_message = format!(
+                "Processed {} closed {} bars; routed_orders={}; notes={}",
+                summary.processed_bars,
+                timeframe.label(),
+                summary.routed_orders,
+                if summary.notes.is_empty() {
+                    "none".to_string()
+                } else {
+                    summary.notes.join(" | ")
+                }
+            );
+            repository.record_paper_trading_session_event(
+                session.id,
+                PaperTradingEventLevel::Info,
+                &poll_message,
+            )?;
+            println!("{poll_message}");
+        }
+
+        polls_completed += 1;
+        if polls_completed >= poll_limit {
+            break;
+        }
+        thread::sleep(Duration::from_secs(poll_seconds.max(1)));
+    }
+
+    let stopped = stop_paper_trading_session(repository, session.id)?;
+    println!(
+        "paper session {} updated: status={} stopped_at={}",
+        stopped.id,
+        stopped.status,
+        stopped.stopped_at.unwrap_or_else(|| "n/a".to_string())
+    );
+    Ok(())
+}
+
+fn place_paper_trading_order(
+    repository: &SqliteRepository,
+    config: &AppConfig,
+    session_id: i64,
+    side: OrderSide,
+    quantity_override: Option<i32>,
+) -> Result<IbkrOrderSubmission> {
+    let session = load_required_paper_session(repository, session_id)?;
+    if session.provider != TradingProvider::Ibkr {
+        bail!(
+            "paper session {} uses provider '{}' but manual order routing is only implemented for ibkr",
+            session.id,
+            session.provider
+        );
+    }
+    if session.environment != TradingEnvironment::Paper {
+        bail!(
+            "paper session {} is in the '{}' environment; manual order routing is only enabled for paper IBKR sessions right now",
+            session.id,
+            session.environment
+        );
+    }
+    if !matches!(
+        session.status,
+        PaperTradingSessionStatus::Configured | PaperTradingSessionStatus::Running
+    ) {
+        bail!(
+            "paper session {} is '{}' and cannot route orders; start a configured session first",
+            session.id,
+            session.status
+        );
+    }
+
+    let root = parse_paper_session_root(&session)?;
+    let quantity = quantity_override.unwrap_or(default_session_order_quantity(&session)?).max(1);
+    let contract = QuarterlyRollPolicy::new(config.strategy.roll_days_before_expiry)
+        .front_month_for(root, Utc::now());
+    let mut trading_session =
+        IbkrTradingSession::new(build_ibkr_gateway_config(config), session.environment)?;
+    match trading_session.submit_market_order(contract, side, quantity) {
+        Ok(submission) => {
+            repository.update_paper_trading_session_status(
+                session.id,
+                PaperTradingSessionStatus::Running,
+                None,
+            )?;
+            repository.record_paper_trading_session_event(
+                session.id,
+                PaperTradingEventLevel::Info,
+                &format_order_submission_event(&submission),
+            )?;
+            Ok(submission)
+        }
+        Err(error) => {
+            repository.record_paper_trading_session_event(
+                session.id,
+                PaperTradingEventLevel::Error,
+                &format!("Order routing failed: {error}"),
+            )?;
+            Err(error)
+        }
+    }
+}
+
+fn load_required_paper_session(
+    repository: &SqliteRepository,
+    session_id: i64,
+) -> Result<StoredPaperTradingSession> {
+    repository
+        .load_paper_trading_session(session_id)?
+        .ok_or_else(|| anyhow::anyhow!("paper session {session_id} was not found"))
+}
+
+fn load_session_strategy_manifest(session: &StoredPaperTradingSession) -> Result<StrategyManifest> {
+    serde_json::from_str::<StrategyManifest>(&session.strategy_config_json)
+        .with_context(|| format!("paper session {} has invalid strategy manifest JSON", session.id))
+}
+
+fn parse_paper_session_root(session: &StoredPaperTradingSession) -> Result<ContractRoot> {
+    match session.root.trim().to_ascii_uppercase().as_str() {
+        "MES" => Ok(ContractRoot::Mes),
+        "MNQ" => Ok(ContractRoot::Mnq),
+        other => bail!("paper session {} uses unsupported root '{other}'", session.id),
+    }
+}
+
+fn parse_paper_session_timeframe(session: &StoredPaperTradingSession) -> Result<Timeframe> {
+    match session.timeframe.trim().to_ascii_lowercase().as_str() {
+        "1m" | "one_minute" => Ok(Timeframe::OneMinute),
+        "5m" | "five_minutes" => Ok(Timeframe::FiveMinutes),
+        other => bail!("paper session {} uses unsupported timeframe '{other}'", session.id),
+    }
+}
+
+fn ensure_runtime_starts_flat(root: ContractRoot, snapshot: &TradingAccountSnapshot) -> Result<()> {
+    let open_positions = snapshot
+        .positions
+        .iter()
+        .filter(|position| position.contract.root == root && position.quantity > 0)
+        .map(|position| format!("{} {:?} x{}", position.contract, position.side, position.quantity))
+        .collect::<Vec<_>>();
+    if open_positions.is_empty() {
+        return Ok(());
+    }
+
+    bail!(
+        "IBKR account must be flat before starting the live paper runtime for {}. Open positions: {}",
+        root,
+        open_positions.join(", ")
+    )
+}
+
+fn default_session_order_quantity(session: &StoredPaperTradingSession) -> Result<i32> {
+    let settings = serde_json::from_str::<SimulationSettings>(&session.simulation_settings_json)
+        .with_context(|| {
+            format!("paper session {} has invalid simulation settings JSON", session.id)
+        })?;
+    Ok(settings.order_size.max(1))
+}
+
+fn format_order_submission_event(submission: &IbkrOrderSubmission) -> String {
+    let mut message = format!(
+        "Submitted IBKR paper order {} {} x{} on account {} (conid {} status={})",
+        display_order_side(submission.side),
+        submission.contract,
+        submission.quantity,
+        submission.account_id,
+        submission.conid,
+        submission.order_status.as_deref().unwrap_or("unknown")
+    );
+    if !submission.warnings.is_empty() {
+        message.push_str(" warnings=");
+        message.push_str(&submission.warnings.join(" | "));
+    }
+    message
+}
+
+fn display_order_side(side: OrderSide) -> &'static str {
+    match side {
+        OrderSide::Buy => "BUY",
+        OrderSide::Sell => "SELL",
+    }
+}
+
+fn format_account_snapshot_event(snapshot: &TradingAccountSnapshot) -> String {
+    format!(
+        "Connected to {} {} account {} | net_liq={} cash={} positions={}",
+        snapshot.provider,
+        snapshot.environment,
+        snapshot.account_id.as_deref().unwrap_or("unknown"),
+        display_optional_money(snapshot.net_liquidation_value),
+        display_optional_money(snapshot.cash_balance),
+        snapshot.positions.len()
+    )
+}
+
+fn print_account_snapshot(snapshot: &TradingAccountSnapshot) {
+    println!("provider_snapshot:");
+    println!("  connected={}", snapshot.connected);
+    if let Some(account_id) = &snapshot.account_id {
+        println!("  account_id={account_id}");
+    }
+    if let Some(net_liq) = snapshot.net_liquidation_value {
+        println!("  net_liquidation_value={net_liq:.2}");
+    }
+    if let Some(cash_balance) = snapshot.cash_balance {
+        println!("  cash_balance={cash_balance:.2}");
+    }
+    if let Some(realized_pnl) = snapshot.realized_pnl {
+        println!("  realized_pnl={realized_pnl:.2}");
+    }
+    if let Some(unrealized_pnl) = snapshot.unrealized_pnl {
+        println!("  unrealized_pnl={unrealized_pnl:.2}");
+    }
+    println!("  positions={}", snapshot.positions.len());
+}
+
+fn display_optional_money(value: Option<f64>) -> String {
+    value.map(|value| format!("{value:.2}")).unwrap_or_else(|| "n/a".to_string())
 }
 
 fn stop_paper_trading_session(
@@ -701,6 +1243,7 @@ fn run_tui_replay(
                 config,
                 entry,
                 config.default_paper_trading_provider(),
+                config.default_paper_trading_environment(),
                 "tui_leaderboard",
             )
         },
@@ -1643,6 +2186,7 @@ fn validate_trade_management_search_space(search_space: &OptimizationSearchSpace
     Ok(())
 }
 
+#[cfg(test)]
 fn normalize_trade_management(
     stop_loss_points: f64,
     reward_multiple: f64,

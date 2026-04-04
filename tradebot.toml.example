@@ -9,8 +9,19 @@ dataset = "GLBX.MDP3"
 mes_continuous_symbol = "MES.c.0"
 mnq_continuous_symbol = "MNQ.c.0"
 
+[ibkr]
+# Current app integration uses the local Client Portal Gateway session.
+# It does not use an IBKR API key or OAuth flow yet.
+gateway_base_url = "https://localhost:5000/v1/api"
+operator_id = "tradebot"
+accept_invalid_tls = true
+request_timeout_seconds = 10
+compete_brokerage_session = false
+# account_id = "DU1234567"
+
 [paper_trading]
 default_provider = "unspecified"
+default_environment = "paper"
 
 [strategy]
 roll_days_before_expiry = 8

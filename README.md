@@ -8,6 +8,8 @@ Rust workspace for a futures research and operator workflow focused on:
 - a Ratatui console for reviewing signals, candles, and provisional parameter optimization
 - optional Telegram and SMS delivery for signal replay
 
+For the current IBKR paper-trading path, see [IBKR_SETUP.md](IBKR_SETUP.md).
+
 ## Current Product Functionality
 
 The app currently centers on `MES` and `MNQ` and assumes `1m` source data for strategy logic.
@@ -32,9 +34,10 @@ The interactive TUI currently provides these views:
 
 - `Replay`: candlestick chart, recent candles, strategy/account summary, and signal log
 - `Strategy`: edit FVG parameters and the chart aggregation timeframe
-- `Strategy Optimization`: enter parameter ranges and an initial guess, then generate a provisional candidate
+- `Strategy Optimization`: define parameter ranges, run the current optimizer workflow, and push a selected candidate back into Strategy + Replay
 - `Settings`: edit replay simulation settings such as initial balance, order size, stop loss, and take profit
 - `Signal Feed`: inspect the stored operator snapshot and recent signal cards
+- `Paper Trading`: inspect stored paper sessions and stop a selected session
 
 Replay behavior today:
 
@@ -47,12 +50,13 @@ Replay behavior today:
 - fixed slippage and per-contract commissions can be applied in simulation
 - initial balance is tracked in the replay account summary
 
-The optimization tab is intentionally a placeholder for now. It generates a random parameter
-selection inside the entered ranges and can push that result back into Strategy + Replay. It is
-not yet a real optimizer.
+The optimization tab now drives the current in-app optimizer workflow. It can screen candidates
+inside entered ranges, run the current validation/test flow, persist optimizer state, and push a
+selected candidate back into Strategy + Replay. It is still an operator-facing workflow rather than
+a separate batch optimization service.
 
 Direct broker execution is still intentionally out of scope. The execution boundary exists, but
-real order routing is not implemented.
+real broker execution is still partial and currently focused on IBKR paper-trading workflows.
 
 ## Configuration
 
@@ -62,12 +66,14 @@ Copy `.env.example` to `.env` to organize runtime secrets and optional logging o
 loads `.env` automatically at startup.
 
 For a full setup checklist, see [MANUAL_SETUP_CHECKLIST.md](MANUAL_SETUP_CHECKLIST.md).
+For the current IBKR account setup path, see [IBKR_SETUP.md](IBKR_SETUP.md).
 
 The config file currently controls:
 
 - storage path
 - preferred market-data source
 - Databento dataset and continuous symbols
+- IBKR Client Portal Gateway settings for paper workflows
 - fair value gap strategy parameters
 - prop-style risk guard settings
 
@@ -176,6 +182,16 @@ Equivalent raw command:
 cargo run -p tradebot-app -- --database /tmp/tradebot.sqlite tui
 ```
 
+IBKR paper-trading workflow:
+
+```bash
+cargo run -p tradebot-app -- --config tradebot.toml paper list
+cargo run -p tradebot-app -- --config tradebot.toml paper status --session-id <id>
+cargo run -p tradebot-app -- --config tradebot.toml paper bars --session-id <id> --timeframe one-minute --limit 20
+cargo run -p tradebot-app -- --config tradebot.toml paper order --session-id <id> --side buy --quantity 1
+cargo run -p tradebot-app -- --config tradebot.toml paper run --session-id <id> --poll-seconds 5
+```
+
 Run the workspace tests without `just`:
 
 ```bash
@@ -196,9 +212,9 @@ cargo test --all
 
 ## Known Limits
 
-- real optimization is not implemented yet
+- optimization is TUI-driven and synchronous; there is no headless batch/distributed optimizer yet
 - simulation settings are not persisted yet
 - strategy logic is single-strategy, single-timeframe (`1m`) today
 - import currently supports Databento `ohlcv-1m`
 - only basic fixed slippage and commission modeling is implemented so far
-- no walk-forward analysis, parameter sweep engine, or comparison dashboard yet
+- comparison and leaderboard tooling are still operator-facing views, not a full research dashboard
