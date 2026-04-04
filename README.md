@@ -12,6 +12,8 @@ For the current IBKR paper-trading path, see [IBKR_SETUP.md](IBKR_SETUP.md).
 For a developer-oriented summary of the current provider-runtime and TUI cleanup split, see [CLEANUP_REVIEW.md](CLEANUP_REVIEW.md).
 For the current workflow-first optimizer/replay review, see
 [WORKFLOW_FIRST_REVIEW.md](WORKFLOW_FIRST_REVIEW.md).
+For the current paper-trading dashboard monitoring review, see
+[PAPER_TRADING_REVIEW.md](PAPER_TRADING_REVIEW.md).
 
 ## Current Product Functionality
 
@@ -64,7 +66,9 @@ Paper-trading operator workflow today:
 
 - create a paper session from `Leaderboard` with `p`
 - switch to `Paper Trading`, press `s` to start the selected session, and use `r` to refresh the
-  latest account snapshot, recent bars, and runtime events
+  latest account snapshot, recent bars, runtime events, and compact operator telemetry
+- confirm the detail pane shows the account connection state, feed freshness, latest
+  signal/orders summary, and runtime note before leaving the session unattended
 - press `a` to launch the same CLI-backed `paper run` polling loop from the TUI, or run
   `tradebot paper run --session-id <id>` manually in another terminal
 - press `x` to stop the selected session
@@ -225,7 +229,9 @@ cargo run -p tradebot-app -- --config tradebot.toml paper stop --session-id <id>
 
 You can run the same start/monitor flow from the TUI: create the session from `Leaderboard`, switch
 to `Paper Trading`, press `s` to load the session context, `r` to refresh the latest telemetry, and
-`a` to launch the same CLI `paper run` loop without introducing a second polling implementation.
+`a` to launch the same CLI `paper run` loop without introducing a second polling implementation. Use
+the detail pane as the operator checkpoint: confirm account connection, feed freshness, latest
+signal/order status, and recent session events before you let the runtime keep polling.
 
 Run the workspace tests without `just`:
 

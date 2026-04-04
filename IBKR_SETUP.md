@@ -103,7 +103,8 @@ cargo run -p tradebot-app -- --config tradebot.toml paper status --session-id <i
 ```
 
 If you already have the TUI open, switch to the `Paper Trading` tab after `paper start`, select the
-same session, and press `r` to confirm the account snapshot and event trail load there too.
+same session, and press `r` to confirm the account snapshot, feed freshness, latest
+signal/order summary, runtime note, and event trail load there too.
 
 3. Verify market data:
 
@@ -139,7 +140,9 @@ cargo run -p tradebot-app -- \
 
 The `Paper Trading` tab can also launch the same runtime loop with `a` after the session is
 started. That key still shells out to the existing CLI `paper run` path, so there is only one
-polling implementation to reason about.
+polling implementation to reason about. Treat the detail pane as the operator dashboard: after each
+refresh, confirm the account connection badge, feed freshness label, latest signal/order status,
+runtime note, and recent event trail still look healthy before leaving the loop running.
 
 ## Runtime limits you should know before using it
 
@@ -177,6 +180,7 @@ If `paper run` refuses to start:
 If the `Paper Trading` tab is not showing fresh telemetry:
 
 - press `r` to refresh after `paper start` succeeds
+- check whether the feed freshness label stays `slow` or `stale`, or the runtime note stops changing
 - confirm `paper status --session-id <id>` still reports the expected session state
 - confirm `paper bars --session-id <id> --timeframe one-minute --limit 20` returns recent bars
 
