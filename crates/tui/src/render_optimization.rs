@@ -3,8 +3,10 @@ use crate::{
     render_runs::{format_signed, format_signed_usize},
     strategy_catalog::{strategy_config_detail_lines, strategy_trade_management},
     strategy_optimization::{
-        OptimizationCandidate, OptimizationMode, OptimizationPanelFocus, StrategyOptimizationState,
-        candidate_status,
+        MAX_EXIT_REWARD_TO_RISK_RATIO, MIN_EXIT_REWARD_TO_RISK_RATIO,
+        MIN_PROMOTION_STABILITY_SCORE, OptimizationCandidate, OptimizationCandidateStatus,
+        OptimizationMode, OptimizationPanelFocus, StrategyOptimizationState,
+        candidate_exit_ratio, candidate_promotion_ready, optimization_candidate_status,
     },
 };
 use ratatui::{
@@ -96,19 +98,20 @@ pub(crate) fn draw_strategy_optimization_body(
     );
     draw_convergence_panel(frame, top[1], optimization_form);
 
-    let total_candidates = optimization_form.optimized_candidates().len();
-    let visible_candidates = optimization_form.sorted_candidates();
-    let visible_candidate_count = visible_candidates.len();
+    let sorted_candidates = optimization_form.sorted_candidates();
+    let visible_candidate_count = sorted_candidates.len();
+    let total_candidate_count = optimization_form.optimized_candidates().len();
     let mut candidate_lines = validation_first_candidate_intro_lines(
         optimization_form.mode(),
         optimization_form.objective().label(),
         optimization_form.archive_filter().label(),
         optimization_form.archive_sort().label(),
         visible_candidate_count,
-        total_candidates,
+        total_candidate_count,
+        optimization_form.optimized_candidates(),
     );
     candidate_lines.extend(
-        visible_candidates
+        sorted_candidates
             .iter()
             .enumerate()
             .flat_map(|(index, candidate)| {
@@ -121,12 +124,12 @@ pub(crate) fn draw_strategy_optimization_body(
             })
             .collect::<Vec<_>>(),
     );
-    if total_candidates == 0 {
+    if total_candidate_count == 0 {
         candidate_lines
             .push(Line::from("No elite candidates yet. Start the optimizer to build the archive."));
     } else if visible_candidate_count == 0 {
         candidate_lines.push(Line::from(format!(
-            "No archived candidates currently match the '{}' filter. Press f to cycle buckets.",
+            "No archive candidates match the '{}' filter yet. Press f to cycle status buckets.",
             optimization_form.archive_filter().label()
         )));
     }
@@ -134,10 +137,9 @@ pub(crate) fn draw_strategy_optimization_body(
         frame,
         bottom[0],
         &format!(
-            "Validation-First Archive ({} | {} | sort {})",
+            "Validation-First Archive ({} | {})",
             optimization_form.mode().label(),
-            optimization_form.archive_filter().label(),
-            optimization_form.archive_sort().label(),
+            optimization_form.archive_filter().label()
         ),
         candidate_lines,
         optimization_form.panel_scroll_offset(OptimizationPanelFocus::Archive),
@@ -317,6 +319,12 @@ fn optimizer_session_lines(optimization_form: &StrategyOptimizationState) -> Vec
             "Archive sort: {} (press o to cycle ranking views)",
             optimization_form.archive_sort().label()
         )),
+        Line::from(format!(
+            "Archive filter: {} (press f to cycle status buckets) | showing {}/{}",
+            optimization_form.archive_filter().label(),
+            optimization_form.sorted_candidates().len(),
+            optimization_form.optimized_candidates().len()
+        )),
         Line::from(incumbent_summary).style(Style::default().fg(Color::Yellow).bold()),
         Line::from(session.latest_status.clone()),
         Line::from(""),
@@ -475,7 +483,7 @@ fn selected_candidate_detail_lines(
         promotion_status.clone(),
         next_action,
         Line::from(
-            "Action rail: focus Archive with ] | j/k choose candidate | Enter replay selected | o cycle archive sort.",
+            "Action rail: focus Archive with ] | j/k choose candidate | f cycle status filter | o cycle archive sort | Enter replay selected.",
         )
         .style(Style::default().fg(Color::Yellow)),
         Line::from(
@@ -737,12 +745,20 @@ fn selected_candidate_detail_lines(
 fn validation_first_candidate_intro_lines(
     optimization_mode: OptimizationMode,
     objective_label: &str,
+    archive_filter_label: &str,
     archive_sort_label: &str,
+    visible_candidate_count: usize,
+    total_candidate_count: usize,
+    candidates: &[OptimizationCandidate],
 ) -> Vec<Line<'static>> {
     vec![
         Line::from("These candidates are ranked on validation data, not training data.")
             .style(Style::default().fg(Color::Cyan)),
+        Line::from(format!(
+            "Current archive filter: {archive_filter_label} (press f to cycle status buckets). Showing {visible_candidate_count}/{total_candidate_count} candidates."
+        )),
         Line::from(format!("Current archive sort: {archive_sort_label} (press o to cycle).")),
+        Line::from(archive_status_summary_line(candidates)),
         Line::from(
             "Focus Archive with ] and use j/k to move the highlighted candidate before pressing Enter to replay it.",
         ),
@@ -762,6 +778,21 @@ fn validation_first_candidate_intro_lines(
         Line::from(validation_ranking_rule(optimization_mode)),
         Line::from(""),
     ]
+}
+
+fn archive_status_summary_line(candidates: &[OptimizationCandidate]) -> String {
+    let summary = OptimizationCandidateStatus::ALL
+        .into_iter()
+        .map(|status| {
+            let count = candidates
+                .iter()
+                .filter(|candidate| optimization_candidate_status(candidate) == status)
+                .count();
+            format!("{} {count}", status.label())
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    format!("Status buckets: {summary}")
 }
 
 fn validation_ranking_rule(optimization_mode: OptimizationMode) -> &'static str {
@@ -830,22 +861,7 @@ fn candidate_instability_label(
 }
 
 fn candidate_status_label(candidate: &OptimizationCandidate) -> &'static str {
-    if candidate_exit_ratio(candidate).is_none() {
-        "invalid-exit-geometry"
-    } else if candidate_promotion_ready(candidate) {
-        "promotion-ready"
-    } else if !candidate.validation_trade_floor_met || candidate.test_closed_trades == 0 {
-        "thin-evidence"
-    } else if candidate.validation_stability_score < MIN_PROMOTION_STABILITY_SCORE {
-        "unstable"
-    } else if candidate.test_realized_pnl <= 0.0
-        || candidate.test_profit_factor <= 1.0
-        || candidate.test_expectancy <= 0.0
-    {
-        "fails-held-out-test"
-    } else {
-        "needs-review"
-    }
+    optimization_candidate_status(candidate).label()
 }
 
 fn candidate_status_style(candidate: &OptimizationCandidate) -> Style {
@@ -881,38 +897,6 @@ fn next_action_copy(candidate: &OptimizationCandidate) -> String {
 
 fn block_rate(generated_signals: usize, blocked_signals: usize) -> f64 {
     if generated_signals == 0 { 0.0 } else { blocked_signals as f64 / generated_signals as f64 }
-}
-
-const MIN_EXIT_REWARD_TO_RISK_RATIO: f64 = 0.75;
-const MAX_EXIT_REWARD_TO_RISK_RATIO: f64 = 5.0;
-const MIN_PROMOTION_STABILITY_SCORE: f64 = 55.0;
-
-fn candidate_exit_ratio(candidate: &OptimizationCandidate) -> Option<f64> {
-    let trade_management = strategy_trade_management(candidate.config);
-
-    if trade_management.stop_loss_points <= f64::EPSILON
-        || trade_management.reward_multiple() <= f64::EPSILON
-    {
-        None
-    } else {
-        Some(trade_management.reward_multiple())
-    }
-}
-
-fn candidate_promotion_ready(candidate: &OptimizationCandidate) -> bool {
-    candidate.validation_trade_floor_met
-        && candidate.validation_stability_score >= MIN_PROMOTION_STABILITY_SCORE
-        && candidate.validation_realized_pnl > 0.0
-        && candidate.validation_closed_trades > 0
-        && candidate.validation_profit_factor > 1.0
-        && candidate.validation_expectancy > 0.0
-        && candidate.test_closed_trades > 0
-        && candidate.test_realized_pnl > 0.0
-        && candidate.test_profit_factor > 1.0
-        && candidate.test_expectancy > 0.0
-        && candidate_exit_ratio(candidate).is_some_and(|ratio| {
-            (MIN_EXIT_REWARD_TO_RISK_RATIO..=MAX_EXIT_REWARD_TO_RISK_RATIO).contains(&ratio)
-        })
 }
 
 fn validation_guardrail_lines(candidate: &OptimizationCandidate) -> Vec<Line<'static>> {
