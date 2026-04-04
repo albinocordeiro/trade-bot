@@ -2665,7 +2665,7 @@ pub(crate) fn candidate_status(candidate: &OptimizationCandidate) -> Optimizatio
     }
 }
 
-fn candidate_exit_ratio(candidate: &OptimizationCandidate) -> Option<f64> {
+pub(crate) fn candidate_exit_ratio(candidate: &OptimizationCandidate) -> Option<f64> {
     let trade_management = strategy_trade_management(candidate.config);
 
     if trade_management.stop_loss_points <= f64::EPSILON
@@ -2677,7 +2677,7 @@ fn candidate_exit_ratio(candidate: &OptimizationCandidate) -> Option<f64> {
     }
 }
 
-fn candidate_promotion_ready(candidate: &OptimizationCandidate) -> bool {
+pub(crate) fn candidate_promotion_ready(candidate: &OptimizationCandidate) -> bool {
     candidate.validation_trade_floor_met
         && candidate.validation_stability_score >= MIN_PROMOTION_STABILITY_SCORE
         && candidate.validation_realized_pnl > 0.0

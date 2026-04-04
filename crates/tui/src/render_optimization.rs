@@ -3,10 +3,9 @@ use crate::{
     render_runs::{format_signed, format_signed_usize},
     strategy_catalog::{strategy_config_detail_lines, strategy_trade_management},
     strategy_optimization::{
-        MAX_EXIT_REWARD_TO_RISK_RATIO, MIN_EXIT_REWARD_TO_RISK_RATIO,
-        MIN_PROMOTION_STABILITY_SCORE, OptimizationCandidate, OptimizationCandidateStatus,
-        OptimizationMode, OptimizationPanelFocus, StrategyOptimizationState,
-        candidate_exit_ratio, candidate_promotion_ready, optimization_candidate_status,
+        MAX_EXIT_REWARD_TO_RISK_RATIO, MIN_EXIT_REWARD_TO_RISK_RATIO, OptimizationCandidate,
+        OptimizationMode, OptimizationPanelFocus, StrategyOptimizationState, candidate_exit_ratio,
+        candidate_promotion_ready, candidate_status,
     },
 };
 use ratatui::{
@@ -157,6 +156,7 @@ pub(crate) fn draw_strategy_optimization_body(
             optimization_form.test_window_label(),
             optimization_form.selected_archive_index(),
             optimization_form.archive_filter().label(),
+            optimization_form.archive_sort().label(),
             visible_candidate_count,
             total_candidates,
             optimization_form.selected_candidate(),
@@ -443,12 +443,23 @@ fn selected_candidate_detail_lines(
     validation_window_label: &str,
     test_window_label: &str,
     selected_candidate_index: usize,
+    archive_filter_label: &str,
+    archive_sort_label: &str,
+    visible_candidate_count: usize,
+    total_candidate_count: usize,
     candidate: Option<&OptimizationCandidate>,
 ) -> Vec<Line<'static>> {
     let Some(candidate) = candidate else {
-        return vec![Line::from(
-            "No optimized candidate is available yet. Start the optimizer and wait for the first validated survivor.",
-        )];
+        return if total_candidate_count == 0 {
+            vec![Line::from(
+                "No optimized candidate is available yet. Start the optimizer and wait for the first validated survivor.",
+            )]
+        } else {
+            vec![Line::from(format!(
+                "No candidate is selected because the '{}' archive filter is showing 0 of {} candidates. Press f to cycle buckets.",
+                archive_filter_label, total_candidate_count
+            ))]
+        };
     };
     let actionable_signals = candidate.generated_signals.saturating_sub(candidate.blocked_signals);
     let instability_label = candidate_instability_label(candidate, optimization_mode);
@@ -471,6 +482,9 @@ fn selected_candidate_detail_lines(
         Line::from(format!("Scope: {} | Objective: {objective_label}", optimization_mode.label()))
             .style(Style::default().fg(Color::Yellow).bold()),
         Line::from(format!(
+            "Archive filter: {archive_filter_label} | visible {visible_candidate_count}/{total_candidate_count} | sort {archive_sort_label}"
+        )),
+        Line::from(format!(
             "Validation rank #{} | training rank #{}",
             selected_candidate_index + 1,
             candidate.training_rank
@@ -483,7 +497,7 @@ fn selected_candidate_detail_lines(
         promotion_status.clone(),
         next_action,
         Line::from(
-            "Action rail: focus Archive with ] | j/k choose candidate | f cycle status filter | o cycle archive sort | Enter replay selected.",
+            "Action rail: focus Archive with ] | j/k choose candidate | Enter replay selected | f cycle status buckets | o cycle archive sort.",
         )
         .style(Style::default().fg(Color::Yellow)),
         Line::from(
@@ -749,16 +763,16 @@ fn validation_first_candidate_intro_lines(
     archive_sort_label: &str,
     visible_candidate_count: usize,
     total_candidate_count: usize,
-    candidates: &[OptimizationCandidate],
 ) -> Vec<Line<'static>> {
     vec![
         Line::from("These candidates are ranked on validation data, not training data.")
             .style(Style::default().fg(Color::Cyan)),
         Line::from(format!(
-            "Current archive filter: {archive_filter_label} (press f to cycle status buckets). Showing {visible_candidate_count}/{total_candidate_count} candidates."
+            "Archive filter: {archive_filter_label} (press f to cycle) | sort: {archive_sort_label} (press o to cycle)."
         )),
-        Line::from(format!("Current archive sort: {archive_sort_label} (press o to cycle).")),
-        Line::from(archive_status_summary_line(candidates)),
+        Line::from(format!(
+            "Showing {visible_candidate_count} of {total_candidate_count} archived candidates in the current status bucket."
+        )),
         Line::from(
             "Focus Archive with ] and use j/k to move the highlighted candidate before pressing Enter to replay it.",
         ),
@@ -861,7 +875,7 @@ fn candidate_instability_label(
 }
 
 fn candidate_status_label(candidate: &OptimizationCandidate) -> &'static str {
-    optimization_candidate_status(candidate).label()
+    candidate_status(candidate).label()
 }
 
 fn candidate_status_style(candidate: &OptimizationCandidate) -> Style {
