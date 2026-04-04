@@ -859,7 +859,7 @@ fn candidate_instability_label(
 ) -> String {
     match optimization_mode {
         OptimizationMode::StrategyOnly => {
-            if candidate.validation_stability_score < 55.0 {
+            if candidate.validation_stability_score < MIN_PROMOTION_STABILITY_SCORE {
                 "Watch: validation signal distribution is uneven across slices.".to_string()
             } else if candidate.validation_supporting_slices * 2 < candidate.validation_slice_count
             {
@@ -875,7 +875,7 @@ fn candidate_instability_label(
                     "Watch: validation closed only {} trades, below the floor of {}.",
                     candidate.validation_closed_trades, candidate.min_validation_closed_trades
                 )
-            } else if candidate.validation_stability_score < 55.0 {
+            } else if candidate.validation_stability_score < MIN_PROMOTION_STABILITY_SCORE {
                 "Watch: validation trade outcomes are unstable across slices.".to_string()
             } else {
                 "Stable: validation trade outcomes stayed reasonably consistent across slices."
@@ -948,7 +948,7 @@ fn validation_guardrail_lines(candidate: &OptimizationCandidate) -> Vec<Line<'st
             .style(Style::default().fg(Color::LightRed).bold()),
         );
     }
-    if candidate.validation_stability_score < 55.0 {
+    if candidate.validation_stability_score < MIN_PROMOTION_STABILITY_SCORE {
         lines.push(
             Line::from(format!(
                 "Guardrail: validation stability is only {stability:.0}% across {count} slices.",
@@ -1092,7 +1092,7 @@ mod tests {
 
     #[test]
     fn archive_status_summary_line_reports_bucket_counts() {
-        let mut ready = sample_candidate();
+        let ready = sample_candidate();
         let mut unstable = sample_candidate();
         unstable.validation_stability_score = 10.0;
 
