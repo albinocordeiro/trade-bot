@@ -65,14 +65,14 @@ pub(crate) fn load_provider_account_snapshot(
     config: &AppConfig,
     session: &StoredPaperTradingSession,
 ) -> Result<Option<TradingAccountSnapshot>> {
-    match session.provider {
-        TradingProvider::Ibkr => {
-            let mut trading_session = connect_ibkr_session(config, session.environment)?;
-            let snapshot = trading_session.sync_account()?;
-            Ok(Some(snapshot))
-        }
-        TradingProvider::TopstepX | TradingProvider::Unspecified => Ok(None),
+    if !provider_supports_account_snapshot(session.provider) {
+        return Ok(None);
     }
+
+    let mut trading_session =
+        connect_provider_session(config, session, ProviderOperation::AccountSnapshot)?;
+    let snapshot = trading_session.sync_account()?;
+    Ok(Some(snapshot))
 }
 
 pub(crate) fn load_provider_recent_bars(
@@ -83,36 +83,16 @@ pub(crate) fn load_provider_recent_bars(
     limit: usize,
 ) -> Result<Vec<Bar>> {
     let request = LiveDataRequest { root, timeframe, limit };
-
-    match session.provider {
-        TradingProvider::Ibkr => {
-            let trading_session = connect_ibkr_session(config, session.environment)?;
-            trading_session.latest_bars(&request)
-        }
-        TradingProvider::TopstepX | TradingProvider::Unspecified => {
-            bail!("provider '{}' does not support broker-backed bar polling yet", session.provider)
-        }
-    }
+    let trading_session = connect_provider_session(config, session, ProviderOperation::RecentBars)?;
+    trading_session.latest_bars(&request)
 }
 
 pub(crate) fn connect_runtime_broker(
     config: &AppConfig,
     session: &StoredPaperTradingSession,
 ) -> Result<Box<dyn LivePaperBroker>> {
-    if session.provider != TradingProvider::Ibkr {
-        bail!(
-            "paper runtime is only implemented for ibkr sessions right now, found '{}'",
-            session.provider
-        );
-    }
-    if session.environment != TradingEnvironment::Paper {
-        bail!(
-            "paper runtime currently supports only the ibkr paper environment, found '{}'",
-            session.environment
-        );
-    }
-
-    Ok(Box::new(connect_ibkr_session(config, session.environment)?))
+    let broker = connect_provider_session(config, session, ProviderOperation::PaperRuntime)?;
+    Ok(Box::new(broker))
 }
 
 pub(crate) fn submit_manual_order(
@@ -126,24 +106,76 @@ pub(crate) fn submit_manual_order(
     Ok(broker.submit_market_order(contract, side, quantity)?.into())
 }
 
+#[derive(Clone, Copy)]
+enum ProviderOperation {
+    AccountSnapshot,
+    RecentBars,
+    PaperRuntime,
+    ManualOrderRouting,
+}
+
+fn provider_supports_account_snapshot(provider: TradingProvider) -> bool {
+    matches!(provider, TradingProvider::Ibkr)
+}
+
 fn connect_manual_order_broker(
     config: &AppConfig,
     session: &StoredPaperTradingSession,
 ) -> Result<IbkrTradingSession> {
-    if session.provider != TradingProvider::Ibkr {
-        bail!(
-            "paper session {} uses provider '{}' but manual order routing is only implemented for ibkr",
-            session.id,
-            session.provider
-        );
+    connect_provider_session(config, session, ProviderOperation::ManualOrderRouting)
+}
+
+fn connect_provider_session(
+    config: &AppConfig,
+    session: &StoredPaperTradingSession,
+    operation: ProviderOperation,
+) -> Result<IbkrTradingSession> {
+    match session.provider {
+        TradingProvider::Ibkr => {}
+        TradingProvider::TopstepX | TradingProvider::Unspecified => {
+            return Err(unsupported_provider_error(session, operation));
+        }
     }
-    if session.environment != TradingEnvironment::Paper {
-        bail!(
-            "paper session {} is in the '{}' environment; manual order routing is only enabled for paper IBKR sessions right now",
-            session.id,
-            session.environment
-        );
+
+    validate_operation_environment(session, operation)?;
+    validate_operation_status(session, operation)?;
+    connect_ibkr_session(config, session.environment)
+}
+
+fn validate_operation_environment(
+    session: &StoredPaperTradingSession,
+    operation: ProviderOperation,
+) -> Result<()> {
+    let requires_paper = matches!(
+        operation,
+        ProviderOperation::PaperRuntime | ProviderOperation::ManualOrderRouting
+    );
+    if requires_paper && session.environment != TradingEnvironment::Paper {
+        match operation {
+            ProviderOperation::PaperRuntime => bail!(
+                "paper runtime currently supports only the ibkr paper environment, found '{}'",
+                session.environment
+            ),
+            ProviderOperation::ManualOrderRouting => bail!(
+                "paper session {} is in the '{}' environment; manual order routing is only enabled for paper IBKR sessions right now",
+                session.id,
+                session.environment
+            ),
+            _ => unreachable!("paper-only validation is only used for paper operations"),
+        }
     }
+
+    Ok(())
+}
+
+fn validate_operation_status(
+    session: &StoredPaperTradingSession,
+    operation: ProviderOperation,
+) -> Result<()> {
+    if !matches!(operation, ProviderOperation::ManualOrderRouting) {
+        return Ok(());
+    }
+
     if !matches!(
         session.status,
         PaperTradingSessionStatus::Configured | PaperTradingSessionStatus::Running
@@ -155,8 +187,36 @@ fn connect_manual_order_broker(
         );
     }
 
-    connect_ibkr_session(config, session.environment)
+    Ok(())
 }
+
+fn unsupported_provider_error(
+    session: &StoredPaperTradingSession,
+    operation: ProviderOperation,
+) -> anyhow::Error {
+    match operation {
+        ProviderOperation::RecentBars => {
+            anyhow::anyhow!(
+                "provider '{}' does not support broker-backed bar polling yet",
+                session.provider
+            )
+        }
+        ProviderOperation::PaperRuntime => anyhow::anyhow!(
+            "paper runtime is only implemented for ibkr sessions right now, found '{}'",
+            session.provider
+        ),
+        ProviderOperation::ManualOrderRouting => anyhow::anyhow!(
+            "paper session {} uses provider '{}' but manual order routing is only implemented for ibkr",
+            session.id,
+            session.provider
+        ),
+        ProviderOperation::AccountSnapshot => anyhow::anyhow!(
+            "provider '{}' does not support broker-backed account snapshots yet",
+            session.provider
+        ),
+    }
+}
+
 fn connect_ibkr_session(
     config: &AppConfig,
     environment: TradingEnvironment,
