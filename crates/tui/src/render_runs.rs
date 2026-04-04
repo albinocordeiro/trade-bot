@@ -216,3 +216,109 @@ pub(crate) fn format_signed_usize(current: usize, previous: usize) -> String {
         format!("-{}", previous - current)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{format_signed, format_signed_usize, selected_run_lines};
+    use tradebot_backtest::TradeQualityMetrics;
+    use tradebot_storage::StoredRunSummary;
+
+    #[test]
+    fn selected_run_lines_include_walk_forward_and_baseline_deltas() {
+        let selected_run = stored_run("candidate", "optimization_validation", 250.0, 40.0, 14, 6);
+        let previous_run = stored_run("baseline", "backtest", 200.0, 55.0, 16, 3);
+        let walk_forward_peer =
+            stored_run("train-peer", "optimization_candidate", 180.0, 35.0, 12, 5);
+        let trade_quality = TradeQualityMetrics {
+            win_rate: 60.0,
+            average_winner: 25.0,
+            average_loser: 11.5,
+            payoff_ratio: 2.2,
+            profit_factor: 1.8,
+            expectancy: 12.5,
+            max_win_streak: 3,
+            max_loss_streak: 1,
+        };
+
+        let rendered = selected_run_lines(
+            &selected_run,
+            Some(&previous_run),
+            Some(&walk_forward_peer),
+            Some(&trade_quality),
+        )
+        .into_iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>();
+
+        assert!(rendered.iter().any(|line| line.contains("Optimization rank: #2")));
+        assert!(rendered.iter().any(|line| line.contains("Run group: wf-1")));
+        assert!(rendered.iter().any(|line| line.contains("Walk-forward pair:")));
+        assert!(rendered.iter().any(|line| line.contains("Train/validate net delta: +70.00")));
+        assert!(rendered.iter().any(|line| line.contains("Baseline: baseline")));
+        assert!(rendered.iter().any(|line| line.contains("Net PnL delta: +50.00")));
+        assert!(rendered.iter().any(|line| line.contains("Closed trades delta: +3")));
+        assert!(rendered.iter().any(|line| line.contains("Signals delta: -2")));
+    }
+
+    #[test]
+    fn selected_run_lines_cover_missing_trade_quality_and_comparison_states() {
+        let mut selected_run = stored_run("solo", "backtest", 90.0, 25.0, 4, 0);
+        selected_run.run_group = None;
+        selected_run.run_rank = None;
+
+        let rendered =
+            selected_run_lines(&selected_run, None, None, Some(&TradeQualityMetrics::default()))
+                .into_iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>();
+
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.contains("No closed trades were stored for this run yet."))
+        );
+        assert!(rendered.iter().any(|line| {
+            line.contains(
+                "No older run is available yet. Save another run to compare improvements.",
+            )
+        }));
+    }
+
+    #[test]
+    fn signed_formatters_keep_explicit_direction_markers() {
+        assert_eq!(format_signed(12.34), "+12.34");
+        assert_eq!(format_signed(-0.25), "-0.25");
+        assert_eq!(format_signed_usize(7, 5), "+2");
+        assert_eq!(format_signed_usize(3, 8), "-5");
+    }
+
+    fn stored_run(
+        name: &str,
+        run_kind: &str,
+        realized_pnl: f64,
+        max_drawdown: f64,
+        generated_signals: usize,
+        closed_trades: usize,
+    ) -> StoredRunSummary {
+        StoredRunSummary {
+            name: name.to_string(),
+            created_at: "2026-04-04T00:00:00Z".to_string(),
+            run_kind: run_kind.to_string(),
+            run_group: Some("wf-1".to_string()),
+            run_rank: Some(2),
+            strategy_name: "Opening Box".to_string(),
+            root: "MES".to_string(),
+            timeframe: "1m".to_string(),
+            start_at: "2026-04-01T13:30:00Z".to_string(),
+            end_at: "2026-04-01T20:00:00Z".to_string(),
+            processed_bars: 390,
+            realized_pnl,
+            gross_realized_pnl: realized_pnl + 20.0,
+            unrealized_pnl: 0.0,
+            commissions_paid: 20.0,
+            max_drawdown,
+            generated_signals,
+            closed_trades,
+        }
+    }
+}
