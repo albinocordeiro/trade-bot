@@ -2750,11 +2750,12 @@ fn parse_usize(raw: &str) -> Result<usize, String> {
 mod tests {
     use super::{
         OptimizationAction, OptimizationArchiveFilter, OptimizationArchiveSort,
-        OptimizationCandidate, OptimizationCandidateBudget, OptimizationCandidateStatus,
-        OptimizationField, OptimizationGenerationPoint, OptimizationMode, OptimizationObjective,
-        OptimizationPanelFocus, OptimizationSessionSnapshot, OptimizationSessionStatus,
-        OptimizationSignalPreview, OptimizationTradePreview, OptimizationWindow,
-        StrategyOptimizationState, optimization_candidate_status,
+        OptimizationCandidate,
+        OptimizationCandidateBudget, OptimizationField, OptimizationGenerationPoint,
+        OptimizationMode, OptimizationObjective, OptimizationPanelFocus,
+        OptimizationSessionSnapshot, OptimizationSessionStatus, OptimizationSignalPreview,
+        OptimizationTradePreview, OptimizationWindow, StrategyOptimizationState,
+        candidate_status_label,
     };
     use crate::strategy_form::ReplayStrategyConfig;
     use chrono::{TimeZone, Utc};
@@ -3009,40 +3010,47 @@ mod tests {
     }
 
     #[test]
-    fn archive_filter_cycles_status_buckets_and_resets_selection() {
+    fn archive_filter_cycles_status_buckets_without_relabeling_global_rank() {
         let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
             FairValueGapConfig::default(),
         ));
         let mut session = sample_session(OptimizationSessionStatus::Paused);
-        session.elite_candidates = vec![
-            sample_candidate_with_status(OptimizationCandidateStatus::ThinEvidence, 15.0, 1.0),
-            sample_candidate_with_status(OptimizationCandidateStatus::NeedsReview, 22.0, 2.0),
-            sample_candidate_with_status(OptimizationCandidateStatus::PromotionReady, 30.0, 3.0),
-        ];
+        let promotion_ready = session.elite_candidates[0].clone();
+
+        let mut thin_evidence = promotion_ready.clone();
+        thin_evidence.validation_trade_floor_met = false;
+        thin_evidence.validation_closed_trades = 2;
+        thin_evidence.test_closed_trades = 0;
+
+        let mut unstable = promotion_ready.clone();
+        unstable.validation_stability_score = 25.0;
+
+        session.elite_candidates = vec![thin_evidence, promotion_ready, unstable];
         state.load_optimizer_session(session);
-        state.focused_panel = OptimizationPanelFocus::Archive;
 
         assert_eq!(state.archive_filter(), OptimizationArchiveFilter::All);
-        assert_eq!(state.sorted_candidates().len(), 3);
-
-        assert!(matches!(state.handle_key(KeyCode::Down), OptimizationAction::Redraw));
-        assert_eq!(state.selected_archive_index(), 1);
+        assert_eq!(state.visible_candidate_count(), 3);
 
         assert!(matches!(state.handle_key(KeyCode::Char('f')), OptimizationAction::Redraw));
         assert_eq!(state.archive_filter(), OptimizationArchiveFilter::PromotionReady);
-        assert_eq!(state.selected_archive_index(), 0);
-        assert_eq!(state.sorted_candidates().len(), 1);
+        assert_eq!(state.visible_candidate_count(), 1);
+        assert_eq!(state.selected_candidate_rank(), Some(2));
         assert_eq!(
-            state.selected_candidate().map(optimization_candidate_status),
-            Some(OptimizationCandidateStatus::PromotionReady)
+            state.selected_candidate().map(candidate_status_label),
+            Some("promotion-ready")
         );
 
         assert!(matches!(state.handle_key(KeyCode::Char('f')), OptimizationAction::Redraw));
         assert_eq!(state.archive_filter(), OptimizationArchiveFilter::NeedsReview);
-        assert_eq!(state.sorted_candidates().len(), 1);
+        assert_eq!(state.visible_candidate_count(), 0);
+        assert!(state.selected_candidate().is_none());
+
+        assert!(matches!(state.handle_key(KeyCode::Char('f')), OptimizationAction::Redraw));
+        assert_eq!(state.archive_filter(), OptimizationArchiveFilter::ThinEvidence);
+        assert_eq!(state.visible_candidate_count(), 1);
         assert_eq!(
-            state.selected_candidate().map(optimization_candidate_status),
-            Some(OptimizationCandidateStatus::NeedsReview)
+            state.selected_candidate().map(candidate_status_label),
+            Some("thin-evidence")
         );
     }
 
