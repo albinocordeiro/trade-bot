@@ -10,6 +10,8 @@ Rust workspace for a futures research and operator workflow focused on:
 
 For the current IBKR paper-trading path, see [IBKR_SETUP.md](IBKR_SETUP.md).
 For a developer-oriented summary of the current provider-runtime and TUI cleanup split, see [CLEANUP_REVIEW.md](CLEANUP_REVIEW.md).
+For the current workflow-first optimizer/replay review, see
+[WORKFLOW_FIRST_REVIEW.md](WORKFLOW_FIRST_REVIEW.md).
 
 ## Current Product Functionality
 
@@ -35,7 +37,9 @@ The interactive TUI currently provides these views:
 
 - `Replay`: candlestick chart, recent candles, strategy/account summary, and signal log
 - `Strategy`: edit FVG parameters and the chart aggregation timeframe
-- `Strategy Optimization`: define parameter ranges, run the current optimizer workflow, and push a selected candidate back into Strategy + Replay
+- `Strategy Optimization`: define parameter ranges, run the current optimizer workflow,
+  review a sortable validation-first archive, and push a selected candidate back into
+  Strategy + Replay
 - `Settings`: edit replay simulation settings such as initial balance, order size, stop loss, and take profit
 - `Signal Feed`: inspect the stored operator snapshot and recent signal cards
 - `Paper Trading`: inspect stored paper sessions and stop a selected session
@@ -55,6 +59,19 @@ The optimization tab now drives the current in-app optimizer workflow. It can sc
 inside entered ranges, run the current validation/test flow, persist optimizer state, and push a
 selected candidate back into Strategy + Replay. It is still an operator-facing workflow rather than
 a separate batch optimization service.
+
+Current workflow-first optimizer review behavior:
+
+- the optimization tab keeps a validation-first archive so ranked candidates stay visible
+  after each generation
+- the selected archive row drives the candidate detail pane, which explains whether
+  replay, rejection, or paper-trading follow-up is the next step
+- pressing `Enter` on an archive candidate applies that exact configuration back into
+  Strategy + Replay on the held-out test window
+- once a candidate is applied, Replay can build a compare overlay between the previous
+  and optimized configurations and toggle across the train/validation/test windows
+- paper-trading follow-up still begins from persisted leaderboard results rather than
+  directly from a transient archive row
 
 Direct broker execution is still intentionally out of scope. The execution boundary exists, but
 real broker execution is still partial and currently focused on IBKR paper-trading workflows.
@@ -214,6 +231,8 @@ cargo test --all
 ## Known Limits
 
 - optimization is TUI-driven and synchronous; there is no headless batch/distributed optimizer yet
+- optimizer archive review is interactive, but shortlist/reject tagging,
+  archive-status filters, and research-journal notes are not implemented yet
 - simulation settings are not persisted yet
 - strategy logic is single-strategy, single-timeframe (`1m`) today
 - import currently supports Databento `ohlcv-1m`
