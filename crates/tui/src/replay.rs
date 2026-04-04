@@ -685,6 +685,14 @@ where
                 if active_tab == ActiveTab::PaperTrading {
                     match paper_trading.handle_key(key.code) {
                         PaperTradingAction::Redraw => continue,
+                        PaperTradingAction::SelectionChanged(_) => {
+                            paper_trading.refresh_selected_session_context(
+                                |session_id| load_paper_trading_session_events(session_id),
+                                |session_id| load_paper_trading_recent_bars(session_id),
+                                |session_id| load_paper_trading_account_snapshot(session_id),
+                            );
+                            continue;
+                        }
                         PaperTradingAction::RefreshRequested => {
                             paper_trading.refresh(
                                 &load_paper_trading_sessions,
@@ -736,6 +744,7 @@ where
                             {
                                 let _ = child.kill();
                                 let _ = child.wait();
+                                paper_trading.clear_runtime_process();
                                 paper_trading.set_status(format!(
                                     "Stopped previous runtime loop for session {active_session_id} before launching session {session_id}."
                                 ));

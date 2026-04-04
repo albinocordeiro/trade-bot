@@ -17,6 +17,7 @@ pub struct PaperTradingAccountSummary {
 pub(crate) enum PaperTradingAction {
     None,
     Redraw,
+    SelectionChanged(i64),
     RefreshRequested,
     StartSelected(i64),
     RunSelected(i64),
@@ -185,13 +186,27 @@ impl PaperTradingState {
     pub(crate) fn handle_key(&mut self, key_code: KeyCode) -> PaperTradingAction {
         match key_code {
             KeyCode::Down | KeyCode::Char('j') => {
+                let previous_index = self.selected_index;
                 let max_index = self.sessions.len().saturating_sub(1);
                 self.selected_index = (self.selected_index + 1).min(max_index);
-                PaperTradingAction::Redraw
+                if self.selected_index != previous_index {
+                    self.selected_session()
+                        .map(|session| PaperTradingAction::SelectionChanged(session.id))
+                        .unwrap_or(PaperTradingAction::Redraw)
+                } else {
+                    PaperTradingAction::Redraw
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => {
+                let previous_index = self.selected_index;
                 self.selected_index = self.selected_index.saturating_sub(1);
-                PaperTradingAction::Redraw
+                if self.selected_index != previous_index {
+                    self.selected_session()
+                        .map(|session| PaperTradingAction::SelectionChanged(session.id))
+                        .unwrap_or(PaperTradingAction::Redraw)
+                } else {
+                    PaperTradingAction::Redraw
+                }
             }
             KeyCode::Char('r') => PaperTradingAction::RefreshRequested,
             KeyCode::Char('s') => self
@@ -289,9 +304,10 @@ mod tests {
 
         assert_eq!(state.handle_key(KeyCode::Char('s')), PaperTradingAction::StartSelected(1));
         assert_eq!(state.handle_key(KeyCode::Char('a')), PaperTradingAction::RunSelected(1));
-        assert_eq!(state.handle_key(KeyCode::Down), PaperTradingAction::Redraw);
+        assert_eq!(state.handle_key(KeyCode::Down), PaperTradingAction::SelectionChanged(2));
         assert_eq!(state.selected_index(), 1);
         assert_eq!(state.handle_key(KeyCode::Char('x')), PaperTradingAction::StopSelected(2));
+        assert_eq!(state.handle_key(KeyCode::Up), PaperTradingAction::SelectionChanged(1));
     }
 
     #[test]
@@ -325,5 +341,53 @@ mod tests {
         state.clear_runtime_process();
         assert_eq!(state.active_runtime_session_id(), None);
         assert_eq!(state.active_runtime_pid(), None);
+    }
+
+    #[test]
+    fn refresh_selected_session_context_follows_selection_changes() {
+        let mut state = PaperTradingState::new(vec![
+            session(1, PaperTradingSessionStatus::Configured),
+            session(2, PaperTradingSessionStatus::Running),
+        ]);
+
+        state.refresh_selected_session_context(
+            |session_id| Ok(vec![event(session_id, &format!("event-{session_id}"))]),
+            |session_id| {
+                let mut latest_bar = bar();
+                latest_bar.volume = session_id as u64;
+                Ok(vec![latest_bar])
+            },
+            |session_id| {
+                Ok(Some(PaperTradingAccountSummary {
+                    position_label: format!("session-{session_id}"),
+                    ..snapshot()
+                }))
+            },
+        );
+        assert_eq!(state.selected_session_events()[0].session_id, 1);
+        assert_eq!(state.selected_recent_bars()[0].volume, 1);
+        assert_eq!(state.selected_account_snapshot().unwrap().position_label, "session-1");
+
+        assert_eq!(state.handle_key(KeyCode::Down), PaperTradingAction::SelectionChanged(2));
+
+        state.refresh_selected_session_context(
+            |session_id| Ok(vec![event(session_id, &format!("event-{session_id}"))]),
+            |session_id| {
+                let mut latest_bar = bar();
+                latest_bar.volume = session_id as u64;
+                Ok(vec![latest_bar])
+            },
+            |session_id| {
+                Ok(Some(PaperTradingAccountSummary {
+                    position_label: format!("session-{session_id}"),
+                    ..snapshot()
+                }))
+            },
+        );
+
+        assert_eq!(state.selected_session().unwrap().id, 2);
+        assert_eq!(state.selected_session_events()[0].session_id, 2);
+        assert_eq!(state.selected_recent_bars()[0].volume, 2);
+        assert_eq!(state.selected_account_snapshot().unwrap().position_label, "session-2");
     }
 }
