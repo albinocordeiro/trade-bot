@@ -1,4 +1,5 @@
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use crossterm::event::KeyCode;
 use tradebot_domain::Bar;
 use tradebot_storage::{StoredPaperTradingSession, StoredPaperTradingSessionEvent};
@@ -30,6 +31,7 @@ pub(crate) struct PaperTradingState {
     account_snapshot: Option<PaperTradingAccountSummary>,
     active_runtime_session_id: Option<i64>,
     active_runtime_pid: Option<u32>,
+    last_refresh_at: Option<DateTime<Utc>>,
     selected_index: usize,
     status_message: Option<String>,
 }
@@ -43,6 +45,7 @@ impl PaperTradingState {
             account_snapshot: None,
             active_runtime_session_id: None,
             active_runtime_pid: None,
+            last_refresh_at: None,
             selected_index: 0,
             status_message: None,
         }
@@ -82,6 +85,10 @@ impl PaperTradingState {
 
     pub(crate) fn active_runtime_pid(&self) -> Option<u32> {
         self.active_runtime_pid
+    }
+
+    pub(crate) fn last_refresh_at(&self) -> Option<DateTime<Utc>> {
+        self.last_refresh_at
     }
 
     pub(crate) fn set_status(&mut self, status_message: impl Into<String>) {
@@ -133,6 +140,7 @@ impl PaperTradingState {
             self.session_events.clear();
             self.recent_bars.clear();
             self.account_snapshot = None;
+            self.last_refresh_at = None;
             self.status_message = None;
             return;
         };
@@ -171,6 +179,7 @@ impl PaperTradingState {
                 issues.join(" | ")
             ))
         };
+        self.last_refresh_at = Some(Utc::now());
     }
 
     pub(crate) fn handle_key(&mut self, key_code: KeyCode) -> PaperTradingAction {

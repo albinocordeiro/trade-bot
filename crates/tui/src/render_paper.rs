@@ -3,7 +3,7 @@ use crate::{
     candlestick_chart::CandlestickChart,
     paper_trading_tab::{PaperTradingAccountSummary, PaperTradingState},
 };
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     prelude::Stylize,
@@ -93,6 +93,7 @@ pub(crate) fn draw_paper_trading_body(
                 paper_trading.selected_account_snapshot(),
                 paper_trading.selected_session_events(),
                 paper_trading.selected_recent_bars(),
+                paper_trading.last_refresh_at(),
                 paper_trading.active_runtime_session_id(),
                 paper_trading.active_runtime_pid(),
             )
@@ -128,6 +129,7 @@ fn paper_trading_detail_lines(
     account_snapshot: Option<&PaperTradingAccountSummary>,
     session_events: &[StoredPaperTradingSessionEvent],
     recent_bars: &[Bar],
+    last_refresh_at: Option<DateTime<Utc>>,
     active_runtime_session_id: Option<i64>,
     active_runtime_pid: Option<u32>,
 ) -> Vec<Line<'static>> {
@@ -182,6 +184,22 @@ fn paper_trading_detail_lines(
     lines.push(Line::from(format!(
         "Active broker position: {}",
         active_position_label(account_snapshot)
+    )));
+    lines.push(Line::from(format!("Last refresh: {}", last_refresh_label(last_refresh_at))));
+    lines.push(
+        Line::from(format!(
+            "Feed freshness: {}",
+            feed_freshness_label(recent_bars, last_refresh_at)
+        ))
+        .style(feed_freshness_style(recent_bars, last_refresh_at)),
+    );
+    lines.push(Line::from(format!(
+        "Latest order status: {}",
+        latest_order_status_label(session_events)
+    )));
+    lines.push(Line::from(format!(
+        "Latest error summary: {}",
+        latest_error_summary(session, session_events)
     )));
     if let Some(status_message) = status_message {
         lines.push(
@@ -340,6 +358,70 @@ fn latest_routed_orders_label(session_events: &[StoredPaperTradingSessionEvent])
         .unwrap_or_else(|| "not available".to_string())
 }
 
+fn latest_order_status_label(session_events: &[StoredPaperTradingSessionEvent]) -> String {
+    session_events
+        .iter()
+        .find_map(|event| parse_latest_order_status(&event.message))
+        .unwrap_or_else(|| "no recent routed order".to_string())
+}
+
+fn latest_error_summary(
+    session: &StoredPaperTradingSession,
+    session_events: &[StoredPaperTradingSessionEvent],
+) -> String {
+    session
+        .latest_error
+        .clone()
+        .or_else(|| {
+            session_events
+                .iter()
+                .find(|event| {
+                    event.level.to_string().eq_ignore_ascii_case("error")
+                        || event.message.contains("failed")
+                        || event.message.contains("mismatch")
+                })
+                .map(|event| event.message.clone())
+        })
+        .unwrap_or_else(|| "none".to_string())
+}
+
+fn last_refresh_label(last_refresh_at: Option<DateTime<Utc>>) -> String {
+    let Some(last_refresh_at) = last_refresh_at else {
+        return "not refreshed yet".to_string();
+    };
+    let age = Utc::now().signed_duration_since(last_refresh_at).num_seconds().max(0);
+    format!("{age}s ago")
+}
+
+fn feed_freshness_label(recent_bars: &[Bar], last_refresh_at: Option<DateTime<Utc>>) -> String {
+    let Some(last_refresh_at) = last_refresh_at else {
+        return "unknown".to_string();
+    };
+    let refresh_age = Utc::now().signed_duration_since(last_refresh_at).num_seconds().max(0);
+    let last_bar_age = recent_bars
+        .last()
+        .map(|bar| Utc::now().signed_duration_since(bar.timestamp).num_seconds().max(0));
+
+    match last_bar_age {
+        Some(age) if age <= 180 && refresh_age <= 10 => format!("healthy (last bar {age}s ago)"),
+        Some(age) if age <= 600 => format!("slow (last bar {age}s ago)"),
+        Some(age) => format!("stale (last bar {age}s ago)"),
+        None if refresh_age <= 10 => "waiting for first recent bar".to_string(),
+        None => "stale (no recent bars loaded)".to_string(),
+    }
+}
+
+fn feed_freshness_style(recent_bars: &[Bar], last_refresh_at: Option<DateTime<Utc>>) -> Style {
+    let label = feed_freshness_label(recent_bars, last_refresh_at);
+    if label.starts_with("healthy") {
+        Style::default().fg(Color::Green).bold()
+    } else if label.starts_with("slow") || label.starts_with("waiting") {
+        Style::default().fg(Color::Yellow).bold()
+    } else {
+        Style::default().fg(Color::LightRed).bold()
+    }
+}
+
 fn active_position_label(account_snapshot: Option<&PaperTradingAccountSummary>) -> String {
     let Some(snapshot) = account_snapshot else {
         return "no account snapshot".to_string();
@@ -380,11 +462,25 @@ fn parse_latest_signal_from_event(message: &str) -> Option<String> {
     Some(format!("{side} (allowed={allowed}) @ {timestamp}"))
 }
 
+fn parse_latest_order_status(message: &str) -> Option<String> {
+    let marker = "status=";
+    let start = message.find(marker)? + marker.len();
+    let status = message[start..].split_whitespace().next()?.trim();
+    let order_id = message
+        .find("order_id=")
+        .map(|index| {
+            message[index + "order_id=".len()..].split_whitespace().next().unwrap_or("n/a")
+        })
+        .unwrap_or("n/a");
+    Some(format!("{status} (order_id={order_id})"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        latest_processed_bar_label, latest_routed_orders_label, latest_signal_label,
-        paper_chart_bars, paper_chart_interval_minutes, recent_bar_lines,
+        feed_freshness_label, latest_order_status_label, latest_processed_bar_label,
+        latest_routed_orders_label, latest_signal_label, paper_chart_bars,
+        paper_chart_interval_minutes, recent_bar_lines,
     };
     use chrono::{TimeZone, Utc};
     use tradebot_domain::{Bar, ContractRoot, InstrumentId, PaperTradingEventLevel, Timeframe};
@@ -431,12 +527,35 @@ mod tests {
             session_id: 1,
             recorded_at: "2026-04-04T14:02:00Z".to_string(),
             level: PaperTradingEventLevel::Info,
-            message: "Processed 1 closed 1m bars; routed_orders=2; notes=2026-04-04T14:01:00+00:00 signal LONG allowed=true notes=none".to_string(),
+            message: "Processed 1 closed 1m bars; routed_orders=2; notes=2026-04-04T14:01:00+00:00 signal LONG allowed=true notes=none | signal transition: BUY MNQM26 x1 status=filled order_id=abc123".to_string(),
         }];
         let bars = vec![bar(Timeframe::OneMinute, 1), bar(Timeframe::OneMinute, 2)];
 
         assert_eq!(latest_routed_orders_label(&events), "2");
         assert!(latest_signal_label(&events).contains("LONG"));
         assert!(latest_processed_bar_label(&bars).contains("2026-04-04 14:02:00"));
+        assert_eq!(latest_order_status_label(&events), "filled (order_id=abc123)");
+    }
+
+    #[test]
+    fn feed_freshness_marks_recent_and_stale_context() {
+        let now = Utc::now();
+        let recent = vec![Bar {
+            instrument: InstrumentId::Continuous(ContractRoot::Mnq),
+            root: ContractRoot::Mnq,
+            timeframe: Timeframe::OneMinute,
+            timestamp: now - chrono::Duration::seconds(30),
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+            volume: 10,
+        }];
+
+        assert!(feed_freshness_label(&recent, Some(now)).starts_with("healthy"));
+        assert!(
+            feed_freshness_label(&[], Some(now - chrono::Duration::seconds(20)))
+                .starts_with("stale")
+        );
     }
 }
