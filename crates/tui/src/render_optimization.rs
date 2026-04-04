@@ -1,11 +1,12 @@
 use crate::{
     render::{button_line, draw_scrollable_text_panel},
     render_runs::{format_signed, format_signed_usize},
-    strategy_catalog::{strategy_config_detail_lines, strategy_trade_management},
+    strategy_catalog::strategy_config_detail_lines,
     strategy_optimization::{
-        MAX_EXIT_REWARD_TO_RISK_RATIO, MIN_EXIT_REWARD_TO_RISK_RATIO, OptimizationCandidate,
+        MAX_EXIT_REWARD_TO_RISK_RATIO, MIN_EXIT_REWARD_TO_RISK_RATIO,
+        MIN_PROMOTION_STABILITY_SCORE, OptimizationCandidate, OptimizationCandidateStatus,
         OptimizationMode, OptimizationPanelFocus, StrategyOptimizationState, candidate_exit_ratio,
-        candidate_promotion_ready, candidate_status,
+        candidate_promotion_ready, optimization_candidate_status,
     },
 };
 use ratatui::{
@@ -1051,7 +1052,8 @@ fn validation_guardrail_lines(candidate: &OptimizationCandidate) -> Vec<Line<'st
 #[cfg(test)]
 mod tests {
     use super::{
-        candidate_status_label, next_action_copy, sparkline_points, validation_ranking_rule,
+        archive_status_summary_line, candidate_status_label, next_action_copy, sparkline_points,
+        validation_ranking_rule,
     };
     use crate::{
         OptimizationCandidate, ReplayStrategyConfig, strategy_optimization::OptimizationMode,
@@ -1075,6 +1077,19 @@ mod tests {
             validation_ranking_rule(OptimizationMode::ExecutionAware)
                 .contains("validation/test health checks")
         );
+    }
+
+    #[test]
+    fn archive_status_summary_line_reports_bucket_counts() {
+        let mut ready = sample_candidate();
+        let mut unstable = sample_candidate();
+        unstable.validation_stability_score = 10.0;
+
+        let summary = archive_status_summary_line(&[ready, unstable]);
+
+        assert!(summary.contains("promotion-ready 1"));
+        assert!(summary.contains("unstable 1"));
+        assert!(summary.contains("fails-held-out-test 0"));
     }
 
     #[test]

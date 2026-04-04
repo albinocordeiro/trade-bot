@@ -1589,7 +1589,8 @@ impl StrategyOptimizationState {
         self.optimizer_session = Some(snapshot);
         self.reset_panel_scroll();
         self.set_selected_archive_index(
-            self.selected_archive_index.min(self.visible_archive_candidate_count().saturating_sub(1)),
+            self.selected_archive_index
+                .min(self.visible_archive_candidate_count().saturating_sub(1)),
         );
     }
 
@@ -2748,11 +2749,12 @@ fn parse_usize(raw: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        OptimizationAction, OptimizationArchiveSort, OptimizationCandidate,
-        OptimizationCandidateBudget, OptimizationField, OptimizationGenerationPoint,
-        OptimizationMode, OptimizationObjective, OptimizationPanelFocus,
-        OptimizationSessionSnapshot, OptimizationSessionStatus, OptimizationSignalPreview,
-        OptimizationTradePreview, OptimizationWindow, StrategyOptimizationState,
+        OptimizationAction, OptimizationArchiveFilter, OptimizationArchiveSort,
+        OptimizationCandidate, OptimizationCandidateBudget, OptimizationCandidateStatus,
+        OptimizationField, OptimizationGenerationPoint, OptimizationMode, OptimizationObjective,
+        OptimizationPanelFocus, OptimizationSessionSnapshot, OptimizationSessionStatus,
+        OptimizationSignalPreview, OptimizationTradePreview, OptimizationWindow,
+        StrategyOptimizationState, optimization_candidate_status,
     };
     use crate::strategy_form::ReplayStrategyConfig;
     use chrono::{TimeZone, Utc};
@@ -3004,6 +3006,44 @@ mod tests {
             .map(|candidate| candidate.test_objective_value)
             .unwrap_or_default();
         assert_eq!(first_test, 30.0);
+    }
+
+    #[test]
+    fn archive_filter_cycles_status_buckets_and_resets_selection() {
+        let mut state = StrategyOptimizationState::new(ReplayStrategyConfig::FairValueGap(
+            FairValueGapConfig::default(),
+        ));
+        let mut session = sample_session(OptimizationSessionStatus::Paused);
+        session.elite_candidates = vec![
+            sample_candidate_with_status(OptimizationCandidateStatus::ThinEvidence, 15.0, 1.0),
+            sample_candidate_with_status(OptimizationCandidateStatus::NeedsReview, 22.0, 2.0),
+            sample_candidate_with_status(OptimizationCandidateStatus::PromotionReady, 30.0, 3.0),
+        ];
+        state.load_optimizer_session(session);
+        state.focused_panel = OptimizationPanelFocus::Archive;
+
+        assert_eq!(state.archive_filter(), OptimizationArchiveFilter::All);
+        assert_eq!(state.sorted_candidates().len(), 3);
+
+        assert!(matches!(state.handle_key(KeyCode::Down), OptimizationAction::Redraw));
+        assert_eq!(state.selected_archive_index(), 1);
+
+        assert!(matches!(state.handle_key(KeyCode::Char('f')), OptimizationAction::Redraw));
+        assert_eq!(state.archive_filter(), OptimizationArchiveFilter::PromotionReady);
+        assert_eq!(state.selected_archive_index(), 0);
+        assert_eq!(state.sorted_candidates().len(), 1);
+        assert_eq!(
+            state.selected_candidate().map(optimization_candidate_status),
+            Some(OptimizationCandidateStatus::PromotionReady)
+        );
+
+        assert!(matches!(state.handle_key(KeyCode::Char('f')), OptimizationAction::Redraw));
+        assert_eq!(state.archive_filter(), OptimizationArchiveFilter::NeedsReview);
+        assert_eq!(state.sorted_candidates().len(), 1);
+        assert_eq!(
+            state.selected_candidate().map(optimization_candidate_status),
+            Some(OptimizationCandidateStatus::NeedsReview)
+        );
     }
 
     #[test]
@@ -3283,5 +3323,94 @@ mod tests {
                 incumbent_validation_score: 21.0,
             }],
         }
+    }
+
+    fn sample_candidate_with_status(
+        status: OptimizationCandidateStatus,
+        validation_score: f64,
+        min_gap_points: f64,
+    ) -> OptimizationCandidate {
+        let mut candidate =
+            sample_session(OptimizationSessionStatus::Paused).elite_candidates.remove(0);
+        if let ReplayStrategyConfig::FairValueGap(mut cfg) = candidate.config {
+            cfg.min_gap_points = min_gap_points;
+            candidate.config = ReplayStrategyConfig::FairValueGap(cfg);
+        }
+
+        candidate.training_rank = min_gap_points.round() as usize;
+        candidate.score = validation_score - 2.0;
+        candidate.validation_score = validation_score;
+        candidate.objective_value = validation_score - 3.0;
+        candidate.validation_objective_value = validation_score - 1.0;
+        candidate.realized_pnl = 12.0;
+        candidate.max_drawdown = 2.0;
+        candidate.closed_trades = 10;
+        candidate.generated_signals = 12;
+        candidate.blocked_signals = 2;
+        candidate.win_rate = 60.0;
+        candidate.payoff_ratio = 1.5;
+        candidate.profit_factor = 1.4;
+        candidate.expectancy = 1.1;
+        candidate.average_trade_net_pnl = 1.2;
+        candidate.dominant_blocker = None;
+        candidate.raw_signal_count = 12;
+        candidate.validation_raw_signal_count = 11;
+        candidate.validation_realized_pnl = 18.0;
+        candidate.validation_max_drawdown = 3.0;
+        candidate.validation_closed_trades = 8;
+        candidate.validation_generated_signals = 11;
+        candidate.validation_blocked_signals = 1;
+        candidate.validation_win_rate = 58.0;
+        candidate.validation_payoff_ratio = 1.4;
+        candidate.validation_profit_factor = 1.3;
+        candidate.validation_expectancy = 1.0;
+        candidate.validation_average_trade_net_pnl = 1.5;
+        candidate.validation_dominant_blocker = None;
+        candidate.validation_slice_count = 3;
+        candidate.validation_supporting_slices = 3;
+        candidate.validation_weak_slices = 0;
+        candidate.validation_stability_score = 80.0;
+        candidate.validation_best_slice_value = validation_score;
+        candidate.validation_worst_slice_value = validation_score - 4.0;
+        candidate.min_validation_closed_trades = 5;
+        candidate.validation_trade_floor_met = true;
+        candidate.test_objective_value = validation_score - 0.5;
+        candidate.test_realized_pnl = 12.0;
+        candidate.test_max_drawdown = 2.0;
+        candidate.test_closed_trades = 6;
+        candidate.test_generated_signals = 10;
+        candidate.test_blocked_signals = 1;
+        candidate.test_win_rate = 57.0;
+        candidate.test_payoff_ratio = 1.3;
+        candidate.test_profit_factor = 1.2;
+        candidate.test_expectancy = 0.9;
+        candidate.test_average_trade_net_pnl = 1.4;
+        candidate.test_dominant_blocker = None;
+
+        match status {
+            OptimizationCandidateStatus::PromotionReady => {}
+            OptimizationCandidateStatus::NeedsReview => {
+                candidate.validation_realized_pnl = 0.0;
+            }
+            OptimizationCandidateStatus::ThinEvidence => {
+                candidate.validation_trade_floor_met = false;
+                candidate.validation_closed_trades = 2;
+            }
+            OptimizationCandidateStatus::Unstable => {
+                candidate.validation_stability_score = 20.0;
+            }
+            OptimizationCandidateStatus::FailsHeldOutTest => {
+                candidate.test_realized_pnl = -1.0;
+            }
+            OptimizationCandidateStatus::InvalidExitGeometry => {
+                if let ReplayStrategyConfig::FairValueGap(mut cfg) = candidate.config {
+                    cfg.trade_management.stop_loss_points = 0.0;
+                    candidate.config = ReplayStrategyConfig::FairValueGap(cfg);
+                }
+            }
+        }
+
+        assert_eq!(optimization_candidate_status(&candidate), status);
+        candidate
     }
 }
