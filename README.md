@@ -76,6 +76,11 @@ Paper-trading operator workflow today:
 The autonomous polling implementation still lives in the CLI `paper run` path; the TUI only
 surfaces and launches that existing runtime.
 
+Quick dashboard read: if the account connection stays healthy, the feed freshness label is not
+stale, and the runtime note or recent events keep changing after refreshes, the operator is still
+looking at the live CLI-backed session rather than stale persisted context. If those indicators stop
+moving, fall back to `paper status` and `paper bars` before trusting the runtime.
+
 Current workflow-first optimizer review behavior:
 
 - the optimization tab keeps a validation-first archive so ranked candidates stay visible

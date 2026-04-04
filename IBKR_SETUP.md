@@ -144,6 +144,14 @@ polling implementation to reason about. Treat the detail pane as the operator da
 refresh, confirm the account connection badge, feed freshness label, latest signal/order status,
 runtime note, and recent event trail still look healthy before leaving the loop running.
 
+### Dashboard quick-read
+
+- `ACCOUNT CONNECTED` plus a non-stale feed label means the tab is still seeing live broker context.
+- the latest signal/order line and runtime note should move when the runtime makes decisions or when
+  you submit a manual paper order.
+- if those indicators stop moving, compare the tab against `paper status` and `paper bars` before
+  restarting or trusting the session.
+
 ## Runtime limits you should know before using it
 
 The current IBKR runtime is usable, but it is not yet the final production-grade shape.

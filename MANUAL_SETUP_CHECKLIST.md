@@ -94,6 +94,7 @@ cargo run -p tradebot-app -- --database /tmp/tradebot.sqlite demo
 - [ ] Run `paper start` for a stored session and confirm the account snapshot loads.
 - [ ] Open the TUI `Paper Trading` tab, refresh the selected session, and confirm the account snapshot plus recent event trail load there too.
 - [ ] In the Paper Trading detail pane, confirm the feed freshness label, latest signal/order summary, and runtime note all update after refresh/run.
+- [ ] If the detail pane stops moving, compare it against `paper status` and `paper bars` before restarting the session.
 - [ ] Run `paper bars` and confirm IBKR market data returns real bars for the selected root.
 - [ ] Run `paper order` once with a small paper quantity before relying on the autonomous runtime.
 - [ ] Start `paper run` only after confirming the IBKR paper account is flat for the selected root.
