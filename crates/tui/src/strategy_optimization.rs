@@ -1440,12 +1440,28 @@ impl StrategyOptimizationState {
         candidates
     }
 
+    pub(crate) fn visible_candidates_with_rank(&self) -> Vec<(usize, &OptimizationCandidate)> {
+        self.sorted_candidates()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, candidate)| self.archive_filter.includes(candidate))
+            .collect()
+    }
+
     pub(crate) fn selected_archive_index(&self) -> usize {
         self.selected_archive_index
     }
 
     pub(crate) fn selected_candidate(&self) -> Option<&OptimizationCandidate> {
-        self.sorted_candidates().get(self.selected_archive_index).copied()
+        self.visible_candidates_with_rank()
+            .get(self.selected_archive_index)
+            .map(|(_, candidate)| *candidate)
+    }
+
+    pub(crate) fn selected_candidate_rank(&self) -> Option<usize> {
+        self.visible_candidates_with_rank()
+            .get(self.selected_archive_index)
+            .map(|(rank, _)| rank + 1)
     }
 
     pub(crate) fn incumbent_candidate(&self) -> Option<&OptimizationCandidate> {
@@ -1496,6 +1512,14 @@ impl StrategyOptimizationState {
 
     pub(crate) fn archive_filter(&self) -> OptimizationArchiveFilter {
         self.archive_filter
+    }
+
+    pub(crate) fn total_candidate_count(&self) -> usize {
+        self.optimized_candidates().len()
+    }
+
+    pub(crate) fn visible_candidate_count(&self) -> usize {
+        self.visible_candidates_with_rank().len()
     }
 
     pub(crate) fn active_replay_window(&self) -> Option<&OptimizationWindow> {
@@ -1671,11 +1695,9 @@ impl StrategyOptimizationState {
             }
             KeyCode::Char('f') => {
                 self.archive_filter = self.archive_filter.next();
-                let visible = self.visible_archive_candidate_count();
-                let total = self.optimized_candidates().len();
                 self.set_selected_archive_index(0);
                 self.status_message = Some(format!(
-                    "Archive filter changed to {} (showing {visible}/{total}).",
+                    "Archive filter changed to {}.",
                     self.archive_filter.label()
                 ));
                 OptimizationAction::Redraw
@@ -1925,7 +1947,7 @@ impl StrategyOptimizationState {
     }
 
     fn set_selected_archive_index(&mut self, index: usize) {
-        let max_index = self.visible_archive_candidate_count().saturating_sub(1);
+        let max_index = self.visible_candidate_count().saturating_sub(1);
         self.selected_archive_index = index.min(max_index);
         self.archive_scroll_offset = self.selected_archive_index.saturating_mul(5);
     }
@@ -2024,9 +2046,31 @@ impl StrategyOptimizationState {
     }
 
     fn decision_priority_tuple(&self, candidate: &OptimizationCandidate) -> (u8, usize, bool, i64) {
-        let status = optimization_candidate_status(candidate);
-        let promotion_ready = status == OptimizationCandidateStatus::PromotionReady;
-        let bucket = status.decision_bucket();
+        let trade_management = strategy_trade_management(candidate.config);
+        let exit_ratio = trade_management.reward_multiple();
+        let valid_exit_geometry =
+            trade_management.stop_loss_points > f64::EPSILON && exit_ratio > f64::EPSILON;
+        let promotion_ready = candidate_promotion_ready(candidate);
+        let thin_evidence =
+            !candidate.validation_trade_floor_met || candidate.test_closed_trades == 0;
+        let unstable = candidate.validation_stability_score < MIN_PROMOTION_STABILITY_SCORE;
+        let held_out_failure = candidate.test_realized_pnl <= 0.0
+            || candidate.test_profit_factor <= 1.0
+            || candidate.test_expectancy <= 0.0;
+
+        let bucket = if !valid_exit_geometry {
+            0
+        } else if promotion_ready {
+            4
+        } else if thin_evidence {
+            1
+        } else if unstable {
+            2
+        } else if held_out_failure {
+            1
+        } else {
+            3
+        };
 
         (
             bucket,
