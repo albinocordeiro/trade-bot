@@ -31,6 +31,14 @@ telemetry/rendering work and highlights the safest follow-on slices for docs, co
 - persist runtime events/status updates so the TUI remains a monitoring surface over stored session
   state rather than a second orchestration path
 
+### Operator docs
+
+- `README.md`, `IBKR_SETUP.md`, and `MANUAL_SETUP_CHECKLIST.md` now carry the same quick-read
+  guidance for deciding when the dashboard is showing fresh broker/runtime context versus stale
+  persisted state
+- the doc surfaces explicitly point operators back to `paper status` and `paper bars` when the
+  detail pane stops moving, which preserves the CLI runtime as the diagnostic source of truth
+
 ## Current Risks
 
 - operator guidance now spans README, IBKR setup docs, the manual checklist, and TUI copy; those
