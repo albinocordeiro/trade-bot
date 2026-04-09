@@ -32,6 +32,22 @@ The app then uses that logged-in gateway session for:
 - manual paper-order routing
 - the autonomous IBKR paper runtime
 
+The app can now also help you verify the gateway state and print the correct login URL:
+
+```bash
+cargo run -p tradebot-app -- --config tradebot.toml ibkr status
+cargo run -p tradebot-app -- --config tradebot.toml ibkr start
+cargo run -p tradebot-app -- --config tradebot.toml ibkr login
+cargo run -p tradebot-app -- --config tradebot.toml ibkr login --open
+```
+
+`ibkr login` is guidance only. It prints the exact gateway login URL derived from
+`[ibkr].gateway_base_url`; it does not automate IBKR authentication.
+`ibkr start` is best-effort only: it can launch a configured local gateway process, but it does
+not claim durable ownership of that process after the CLI command exits.
+Passing `--open` or setting `open_login_browser = true` only attempts to open the browser after
+printing the URL; manual login is still required.
+
 ## What is not used today
 
 The app does not currently use:
@@ -66,6 +82,12 @@ operator_id = "tradebot"
 accept_invalid_tls = true
 request_timeout_seconds = 10
 compete_brokerage_session = false
+# Optional launcher support for `tradebot ibkr start`
+# gateway_command = "/Applications/IBKR Gateway/bin/run.sh"
+# gateway_args = ["root/conf.yaml"]
+# gateway_working_directory = "/Applications/IBKR Gateway"
+# gateway_start_timeout_seconds = 15
+# open_login_browser = false
 # account_id = "DU1234567"
 
 [paper_trading]
@@ -79,6 +101,25 @@ Notes:
 - `operator_id` is required because IBKR futures order payloads need `extOperator`.
 - `accept_invalid_tls = true` is usually correct for the local gateway certificate.
 - `account_id` is optional if the gateway exposes only the intended paper account.
+- trade-bot derives the login URL from the gateway origin, so
+  `https://localhost:5000/v1/api` becomes `https://localhost:5000`.
+- `gateway_command` and related launcher settings are optional. If unset, `ibkr start` will tell
+  you to launch the gateway yourself.
+- `open_login_browser` only controls a best-effort browser launch after printing the URL. Failed
+  browser opening does not change the manual-login requirement.
+
+## Authentication constraints you should plan around
+
+IBKR's Client Portal API still requires manual login for individual-client accounts.
+
+- the gateway should run locally on the same machine as `trade-bot`
+- you must log in manually through the local browser session
+- reauthentication is required after midnight
+- only one brokerage session per username can be active across IBKR services at a time
+
+If `paper start` or `paper run` reports an IBKR prerequisite problem, the app now leaves the
+session in `configured` instead of marking it failed so you can fix the gateway/login state and
+retry cleanly.
 
 ## First validation steps
 
@@ -104,7 +145,9 @@ cargo run -p tradebot-app -- --config tradebot.toml paper status --session-id <i
 
 If you already have the TUI open, switch to the `Paper Trading` tab after `paper start`, select the
 same session, and press `r` to confirm the account snapshot, feed freshness, latest
-signal/order summary, runtime note, and event trail load there too.
+signal/order summary, runtime note, IBKR gateway badge/detail, and event trail load there too.
+If you want to stay in the TUI, use `g` to best-effort start the configured gateway and `o` to open
+the local login page before retrying `s`/`a`.
 
 3. Verify market data:
 

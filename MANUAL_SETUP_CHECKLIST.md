@@ -87,6 +87,8 @@ cargo run -p tradebot-app -- --database /tmp/tradebot.sqlite demo
 
 - [ ] Confirm you want to use the current local IBKR Client Portal Gateway path rather than a future OAuth/API-key integration.
 - [ ] Install and launch the IBKR Client Portal Gateway on the same machine as the app.
+- [ ] Run `cargo run -p tradebot-app -- --config tradebot.toml ibkr status` and confirm the reported gateway/login URL is correct for this machine.
+- [ ] If you configured `[ibkr].gateway_command`, run `cargo run -p tradebot-app -- --config tradebot.toml ibkr start` and confirm it makes the gateway reachable.
 - [ ] Confirm you can sign into the gateway with your paper-trading username.
 - [ ] Confirm your gateway session is paper mode, not live mode.
 - [ ] Copy the `[ibkr]` section from [`tradebot.toml.example`](tradebot.toml.example) into `tradebot.toml`.

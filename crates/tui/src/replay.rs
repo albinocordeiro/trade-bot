@@ -1,4 +1,4 @@
-use crate::paper_trading_tab::PaperTradingAccountSummary;
+use crate::paper_trading_tab::{PaperTradingAccountSummary, PaperTradingGatewaySummary};
 use crate::{
     paper_trading_tab::{PaperTradingAction, PaperTradingState},
     render::draw_tui,
@@ -275,6 +275,7 @@ fn initial_strategy_drafts(
     drafts
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_replay_dashboard<S, G, F, O, C>(
     replay: BacktestReplay<S, G>,
     snapshot: &OperatorSnapshot,
@@ -293,9 +294,12 @@ pub fn run_replay_dashboard<S, G, F, O, C>(
     load_paper_trading_session_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
     load_paper_trading_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
     load_paper_trading_account_snapshot: impl Fn(i64) -> Result<Option<PaperTradingAccountSummary>>,
+    load_paper_trading_gateway_summary: impl Fn(i64) -> Result<Option<PaperTradingGatewaySummary>>,
     create_paper_trading_session: impl Fn(
         &StoredOptimizedStrategyResult,
     ) -> Result<StoredPaperTradingSession>,
+    start_ibkr_gateway_for_session: impl Fn(i64) -> Result<String>,
+    open_ibkr_login_for_session: impl Fn(i64) -> Result<String>,
     start_paper_trading_session: impl Fn(i64) -> Result<StoredPaperTradingSession>,
     run_paper_trading_session: impl Fn(i64) -> Result<Child>,
     stop_paper_trading_session: impl Fn(i64) -> Result<StoredPaperTradingSession>,
@@ -349,7 +353,10 @@ where
         load_paper_trading_session_events,
         load_paper_trading_recent_bars,
         load_paper_trading_account_snapshot,
+        load_paper_trading_gateway_summary,
         create_paper_trading_session,
+        start_ibkr_gateway_for_session,
+        open_ibkr_login_for_session,
         start_paper_trading_session,
         run_paper_trading_session,
         stop_paper_trading_session,
@@ -361,6 +368,7 @@ where
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_loop<B, S, G, F, O, C>(
     terminal: &mut Terminal<B>,
     mut replay: BacktestReplay<S, G>,
@@ -384,9 +392,12 @@ fn run_loop<B, S, G, F, O, C>(
     load_paper_trading_session_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
     load_paper_trading_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
     load_paper_trading_account_snapshot: impl Fn(i64) -> Result<Option<PaperTradingAccountSummary>>,
+    load_paper_trading_gateway_summary: impl Fn(i64) -> Result<Option<PaperTradingGatewaySummary>>,
     create_paper_trading_session: impl Fn(
         &StoredOptimizedStrategyResult,
     ) -> Result<StoredPaperTradingSession>,
+    start_ibkr_gateway_for_session: impl Fn(i64) -> Result<String>,
+    open_ibkr_login_for_session: impl Fn(i64) -> Result<String>,
     start_paper_trading_session: impl Fn(i64) -> Result<StoredPaperTradingSession>,
     run_paper_trading_session: impl Fn(i64) -> Result<Child>,
     stop_paper_trading_session: impl Fn(i64) -> Result<StoredPaperTradingSession>,
@@ -658,11 +669,10 @@ where
                                 Ok(session) => {
                                     paper_trading.refresh(
                                         &load_paper_trading_sessions,
-                                        |session_id| load_paper_trading_session_events(session_id),
-                                        |session_id| load_paper_trading_recent_bars(session_id),
-                                        |session_id| {
-                                            load_paper_trading_account_snapshot(session_id)
-                                        },
+                                        &load_paper_trading_session_events,
+                                        &load_paper_trading_recent_bars,
+                                        &load_paper_trading_account_snapshot,
+                                        &load_paper_trading_gateway_summary,
                                     );
                                     paper_trading.set_status(format!(
                                         "Created paper session {} for {}.",
@@ -687,19 +697,52 @@ where
                         PaperTradingAction::Redraw => continue,
                         PaperTradingAction::SelectionChanged(_) => {
                             paper_trading.refresh_selected_session_context(
-                                |session_id| load_paper_trading_session_events(session_id),
-                                |session_id| load_paper_trading_recent_bars(session_id),
-                                |session_id| load_paper_trading_account_snapshot(session_id),
+                                &load_paper_trading_session_events,
+                                &load_paper_trading_recent_bars,
+                                &load_paper_trading_account_snapshot,
+                                &load_paper_trading_gateway_summary,
                             );
                             continue;
                         }
                         PaperTradingAction::RefreshRequested => {
                             paper_trading.refresh(
                                 &load_paper_trading_sessions,
-                                |session_id| load_paper_trading_session_events(session_id),
-                                |session_id| load_paper_trading_recent_bars(session_id),
-                                |session_id| load_paper_trading_account_snapshot(session_id),
+                                &load_paper_trading_session_events,
+                                &load_paper_trading_recent_bars,
+                                &load_paper_trading_account_snapshot,
+                                &load_paper_trading_gateway_summary,
                             );
+                            continue;
+                        }
+                        PaperTradingAction::GatewayStartSelected(session_id) => {
+                            match start_ibkr_gateway_for_session(session_id) {
+                                Ok(message) => {
+                                    paper_trading.refresh(
+                                        &load_paper_trading_sessions,
+                                        &load_paper_trading_session_events,
+                                        &load_paper_trading_recent_bars,
+                                        &load_paper_trading_account_snapshot,
+                                        &load_paper_trading_gateway_summary,
+                                    );
+                                    paper_trading.set_status(message);
+                                }
+                                Err(error) => {
+                                    paper_trading.set_status(format!(
+                                        "Could not start the IBKR gateway for session {session_id}: {error}"
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+                        PaperTradingAction::GatewayLoginSelected(session_id) => {
+                            match open_ibkr_login_for_session(session_id) {
+                                Ok(message) => paper_trading.set_status(message),
+                                Err(error) => {
+                                    paper_trading.set_status(format!(
+                                        "Could not open IBKR login guidance for session {session_id}: {error}"
+                                    ));
+                                }
+                            }
                             continue;
                         }
                         PaperTradingAction::StartSelected(session_id) => {
@@ -707,13 +750,10 @@ where
                                 Ok(session) => {
                                     paper_trading.refresh(
                                         &load_paper_trading_sessions,
-                                        |selected_id| {
-                                            load_paper_trading_session_events(selected_id)
-                                        },
-                                        |selected_id| load_paper_trading_recent_bars(selected_id),
-                                        |selected_id| {
-                                            load_paper_trading_account_snapshot(selected_id)
-                                        },
+                                        &load_paper_trading_session_events,
+                                        &load_paper_trading_recent_bars,
+                                        &load_paper_trading_account_snapshot,
+                                        &load_paper_trading_gateway_summary,
                                     );
                                     paper_trading.set_status(format!(
                                         "Started paper session {} for {}. Run `paper run --session-id {}` in another terminal to keep the autonomous loop polling.",
@@ -781,13 +821,10 @@ where
                                 Ok(session) => {
                                     paper_trading.refresh(
                                         &load_paper_trading_sessions,
-                                        |selected_id| {
-                                            load_paper_trading_session_events(selected_id)
-                                        },
-                                        |selected_id| load_paper_trading_recent_bars(selected_id),
-                                        |selected_id| {
-                                            load_paper_trading_account_snapshot(selected_id)
-                                        },
+                                        &load_paper_trading_session_events,
+                                        &load_paper_trading_recent_bars,
+                                        &load_paper_trading_account_snapshot,
+                                        &load_paper_trading_gateway_summary,
                                     );
                                     paper_trading.set_status(format!(
                                         "Stopped paper session {} for {}.",
@@ -837,9 +874,10 @@ where
                         {
                             paper_trading.refresh(
                                 &load_paper_trading_sessions,
-                                |session_id| load_paper_trading_session_events(session_id),
-                                |session_id| load_paper_trading_recent_bars(session_id),
-                                |session_id| load_paper_trading_account_snapshot(session_id),
+                                &load_paper_trading_session_events,
+                                &load_paper_trading_recent_bars,
+                                &load_paper_trading_account_snapshot,
+                                &load_paper_trading_gateway_summary,
                             );
                         }
                     }
@@ -865,9 +903,10 @@ where
                         {
                             paper_trading.refresh(
                                 &load_paper_trading_sessions,
-                                |session_id| load_paper_trading_session_events(session_id),
-                                |session_id| load_paper_trading_recent_bars(session_id),
-                                |session_id| load_paper_trading_account_snapshot(session_id),
+                                &load_paper_trading_session_events,
+                                &load_paper_trading_recent_bars,
+                                &load_paper_trading_account_snapshot,
+                                &load_paper_trading_gateway_summary,
                             );
                         }
                     }
@@ -975,9 +1014,10 @@ where
                 if last_paper_refresh.elapsed() >= Duration::from_secs(2) {
                     paper_trading.refresh(
                         &load_paper_trading_sessions,
-                        |session_id| load_paper_trading_session_events(session_id),
-                        |session_id| load_paper_trading_recent_bars(session_id),
-                        |session_id| load_paper_trading_account_snapshot(session_id),
+                        &load_paper_trading_session_events,
+                        &load_paper_trading_recent_bars,
+                        &load_paper_trading_account_snapshot,
+                        &load_paper_trading_gateway_summary,
                     );
                     last_paper_refresh = Instant::now();
                 }

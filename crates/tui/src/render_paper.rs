@@ -1,7 +1,10 @@
 use crate::{
     bar_aggregation::ChartBar,
     candlestick_chart::CandlestickChart,
-    paper_trading_tab::{PaperTradingAccountSummary, PaperTradingState},
+    paper_trading_tab::{
+        PaperTradingAccountSummary, PaperTradingGatewayStatusKind, PaperTradingGatewaySummary,
+        PaperTradingState,
+    },
 };
 use chrono::{DateTime, Utc};
 use ratatui::{
@@ -26,7 +29,7 @@ pub(crate) fn draw_paper_trading_body(
         .split(area);
     let detail_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(11), Constraint::Min(10), Constraint::Min(8)])
+        .constraints([Constraint::Length(13), Constraint::Min(10), Constraint::Min(8)])
         .split(chunks[1]);
 
     let list_lines = if paper_trading.sessions().is_empty() {
@@ -35,7 +38,9 @@ pub(crate) fn draw_paper_trading_body(
         )]
     } else {
         let mut lines = vec![
-            Line::from("Controls: j/k move | s start | a run loop | x stop | r refresh")
+            Line::from(
+                "Controls: j/k move | g gateway start | o open login | s start | a run loop | x stop | r refresh",
+            )
                 .style(Style::default().fg(Color::Cyan)),
             Line::from(""),
         ];
@@ -73,6 +78,7 @@ pub(crate) fn draw_paper_trading_body(
                 session,
                 paper_trading.status_message(),
                 paper_trading.selected_account_snapshot(),
+                paper_trading.selected_gateway_summary(),
                 paper_trading.selected_session_events(),
                 paper_trading.selected_recent_bars(),
                 paper_trading.last_refresh_at(),
@@ -105,10 +111,12 @@ pub(crate) fn draw_paper_trading_body(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paper_trading_detail_lines(
     session: &StoredPaperTradingSession,
     status_message: Option<&str>,
     account_snapshot: Option<&PaperTradingAccountSummary>,
+    gateway_summary: Option<&PaperTradingGatewaySummary>,
     session_events: &[StoredPaperTradingSessionEvent],
     recent_bars: &[Bar],
     last_refresh_at: Option<DateTime<Utc>>,
@@ -119,7 +127,7 @@ fn paper_trading_detail_lines(
     let latest_error = latest_error_summary(session, session_events);
     let mut lines = vec![
         paper_session_status_badge_line(session, active_runtime_session_id, active_runtime_pid),
-        paper_session_health_badge_line(account_snapshot, &feed_freshness),
+        paper_session_health_badge_line(account_snapshot, gateway_summary, &feed_freshness),
         Line::from(format!(
             "Strategy: {} | {} {} | feed {}",
             session.strategy_name.replace('_', " "),
@@ -147,6 +155,7 @@ fn paper_trading_detail_lines(
             feed_freshness
         ))
         .style(feed_freshness_style(recent_bars, last_refresh_at)),
+        gateway_summary_line(gateway_summary),
         Line::from(format!(
             "Flow: {} | routed {} | {}",
             latest_signal_label(session_events),
@@ -180,7 +189,12 @@ fn paper_trading_detail_lines(
     lines.push(
         Line::from(format!(
             "Next step: {}",
-            operator_next_step_label(session, status_message, active_runtime_session_id)
+            operator_next_step_label(
+                session,
+                status_message,
+                gateway_summary,
+                active_runtime_session_id
+            )
         ))
         .style(Style::default().fg(Color::Cyan)),
     );
@@ -232,12 +246,14 @@ fn paper_session_status_badge_line(
 
 fn paper_session_health_badge_line(
     account_snapshot: Option<&PaperTradingAccountSummary>,
+    gateway_summary: Option<&PaperTradingGatewaySummary>,
     feed_freshness: &str,
 ) -> Line<'static> {
-    Line::from(join_badges(vec![
-        feed_badge(feed_freshness),
-        account_connection_badge(account_snapshot),
-    ]))
+    let mut badges = vec![feed_badge(feed_freshness), account_connection_badge(account_snapshot)];
+    if let Some(gateway_summary) = gateway_summary {
+        badges.push(gateway_badge(gateway_summary));
+    }
+    Line::from(join_badges(badges))
 }
 
 fn paper_trading_event_lines(paper_trading: &PaperTradingState) -> Vec<Line<'static>> {
@@ -479,13 +495,27 @@ fn account_value_label(value: Option<f64>) -> String {
     value.map(|value| format!("{value:.2}")).unwrap_or_else(|| "n/a".to_string())
 }
 
+fn gateway_summary_line(gateway_summary: Option<&PaperTradingGatewaySummary>) -> Line<'static> {
+    match gateway_summary {
+        Some(gateway_summary) => Line::from(format!("Gateway: {}", gateway_summary.detail))
+            .style(gateway_detail_style(gateway_summary.kind)),
+        None => Line::from("Gateway: not applicable for this provider")
+            .style(Style::default().fg(Color::Gray)),
+    }
+}
+
 fn operator_next_step_label(
     session: &StoredPaperTradingSession,
     status_message: Option<&str>,
+    gateway_summary: Option<&PaperTradingGatewaySummary>,
     active_runtime_session_id: Option<i64>,
 ) -> String {
     if let Some(status_message) = status_message {
         return status_message.to_string();
+    }
+
+    if let Some(gateway_summary) = gateway_summary {
+        return gateway_summary.next_step.clone();
     }
 
     match session.status {
@@ -568,6 +598,36 @@ fn account_connection_badge(
         }
     };
     badge(label, style)
+}
+
+fn gateway_badge(gateway_summary: &PaperTradingGatewaySummary) -> Span<'static> {
+    let style = match gateway_summary.kind {
+        PaperTradingGatewayStatusKind::Ready => {
+            Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+        }
+        PaperTradingGatewayStatusKind::LoginRequired
+        | PaperTradingGatewayStatusKind::UnknownContext => {
+            Style::default().fg(Color::Black).bg(Color::Yellow).bold()
+        }
+        PaperTradingGatewayStatusKind::Unreachable | PaperTradingGatewayStatusKind::Mismatch => {
+            Style::default().fg(Color::White).bg(Color::Red).bold()
+        }
+    };
+
+    badge(format!(" {} ", gateway_summary.status_label), style)
+}
+
+fn gateway_detail_style(kind: PaperTradingGatewayStatusKind) -> Style {
+    match kind {
+        PaperTradingGatewayStatusKind::Ready => Style::default().fg(Color::Green).bold(),
+        PaperTradingGatewayStatusKind::LoginRequired
+        | PaperTradingGatewayStatusKind::UnknownContext => {
+            Style::default().fg(Color::Yellow).bold()
+        }
+        PaperTradingGatewayStatusKind::Unreachable | PaperTradingGatewayStatusKind::Mismatch => {
+            Style::default().fg(Color::LightRed).bold()
+        }
+    }
 }
 
 fn runtime_badge(
@@ -686,7 +746,9 @@ mod tests {
     };
     use tradebot_storage::{StoredPaperTradingSession, StoredPaperTradingSessionEvent};
 
-    use crate::paper_trading_tab::PaperTradingAccountSummary;
+    use crate::paper_trading_tab::{
+        PaperTradingAccountSummary, PaperTradingGatewayStatusKind, PaperTradingGatewaySummary,
+    };
 
     fn bar(timeframe: Timeframe, minute: u32) -> Bar {
         Bar {
@@ -778,10 +840,17 @@ mod tests {
             net_liquidation_value: Some(1010.0),
             position_label: "MNQM26 Long x1".to_string(),
         };
+        let gateway = PaperTradingGatewaySummary {
+            kind: PaperTradingGatewayStatusKind::LoginRequired,
+            status_label: "IBKR LOGIN REQUIRED".to_string(),
+            detail: "gateway reachable but session is not ready".to_string(),
+            next_step: "Open https://localhost:5000 on this machine and sign in.".to_string(),
+        };
         let lines = paper_trading_detail_lines(
             &session,
             None,
             Some(&snapshot),
+            Some(&gateway),
             &events,
             &[bar(Timeframe::OneMinute, 1), bar(Timeframe::OneMinute, 2)],
             Some(Utc::now()),
@@ -794,22 +863,29 @@ mod tests {
         assert!(rendered.contains("RUNTIME ACTIVE PID 4321"));
         assert!(rendered.contains("FEED "));
         assert!(rendered.contains("ACCOUNT UP"));
+        assert!(rendered.contains("IBKR LOGIN REQUIRED"));
         assert!(rendered.contains("Account: connected DU123456"));
+        assert!(rendered.contains("Gateway: gateway reachable but session is not ready"));
         assert!(rendered.contains("net liq 1010.00"));
         assert!(rendered.contains("pos MNQM26 Long x1"));
         assert!(rendered.contains("Flow:"));
         assert!(rendered.contains("Runtime note:"));
-        assert!(rendered.contains("runtime is active in this tab"));
+        assert!(rendered.contains("Open https://localhost:5000 on this machine and sign in."));
     }
 
     #[test]
     fn operator_guidance_tracks_session_status() {
         assert!(
-            operator_next_step_label(&session(PaperTradingSessionStatus::Configured), None, None)
-                .contains("press s to snapshot/start")
+            operator_next_step_label(
+                &session(PaperTradingSessionStatus::Configured),
+                None,
+                None,
+                None
+            )
+            .contains("press s to snapshot/start")
         );
         assert!(
-            operator_next_step_label(&session(PaperTradingSessionStatus::Failed), None, None)
+            operator_next_step_label(&session(PaperTradingSessionStatus::Failed), None, None, None)
                 .contains("latest error")
         );
     }

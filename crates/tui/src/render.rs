@@ -32,6 +32,7 @@ use tradebot_engine::PropRuleGuard;
 use tradebot_storage::OperatorSnapshot;
 use tradebot_strategy_sdk::{Strategy, StrategyOverlaySnapshot};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_tui<S, G>(
     frame: &mut ratatui::Frame<'_>,
     replay: &BacktestReplay<S, G>,

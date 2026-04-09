@@ -14,11 +14,30 @@ pub struct PaperTradingAccountSummary {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaperTradingGatewayStatusKind {
+    Ready,
+    LoginRequired,
+    Unreachable,
+    UnknownContext,
+    Mismatch,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperTradingGatewaySummary {
+    pub kind: PaperTradingGatewayStatusKind,
+    pub status_label: String,
+    pub detail: String,
+    pub next_step: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PaperTradingAction {
     None,
     Redraw,
     SelectionChanged(i64),
     RefreshRequested,
+    GatewayStartSelected(i64),
+    GatewayLoginSelected(i64),
     StartSelected(i64),
     RunSelected(i64),
     StopSelected(i64),
@@ -30,6 +49,7 @@ pub(crate) struct PaperTradingState {
     session_events: Vec<StoredPaperTradingSessionEvent>,
     recent_bars: Vec<Bar>,
     account_snapshot: Option<PaperTradingAccountSummary>,
+    gateway_summary: Option<PaperTradingGatewaySummary>,
     active_runtime_session_id: Option<i64>,
     active_runtime_pid: Option<u32>,
     last_refresh_at: Option<DateTime<Utc>>,
@@ -44,6 +64,7 @@ impl PaperTradingState {
             session_events: Vec::new(),
             recent_bars: Vec::new(),
             account_snapshot: None,
+            gateway_summary: None,
             active_runtime_session_id: None,
             active_runtime_pid: None,
             last_refresh_at: None,
@@ -74,6 +95,10 @@ impl PaperTradingState {
 
     pub(crate) fn selected_account_snapshot(&self) -> Option<&PaperTradingAccountSummary> {
         self.account_snapshot.as_ref()
+    }
+
+    pub(crate) fn selected_gateway_summary(&self) -> Option<&PaperTradingGatewaySummary> {
+        self.gateway_summary.as_ref()
     }
 
     pub(crate) fn status_message(&self) -> Option<&str> {
@@ -112,6 +137,7 @@ impl PaperTradingState {
         load_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
         load_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
         load_account_snapshot: impl Fn(i64) -> Result<Option<PaperTradingAccountSummary>>,
+        load_gateway_summary: impl Fn(i64) -> Result<Option<PaperTradingGatewaySummary>>,
     ) {
         match load_sessions() {
             Ok(sessions) => {
@@ -123,6 +149,7 @@ impl PaperTradingState {
                     load_events,
                     load_recent_bars,
                     load_account_snapshot,
+                    load_gateway_summary,
                 );
             }
             Err(error) => {
@@ -136,13 +163,10 @@ impl PaperTradingState {
         load_events: impl Fn(i64) -> Result<Vec<StoredPaperTradingSessionEvent>>,
         load_recent_bars: impl Fn(i64) -> Result<Vec<Bar>>,
         load_account_snapshot: impl Fn(i64) -> Result<Option<PaperTradingAccountSummary>>,
+        load_gateway_summary: impl Fn(i64) -> Result<Option<PaperTradingGatewaySummary>>,
     ) {
         let Some(session_id) = self.selected_session().map(|session| session.id) else {
-            self.session_events.clear();
-            self.recent_bars.clear();
-            self.account_snapshot = None;
-            self.last_refresh_at = None;
-            self.status_message = None;
+            self.clear_selected_session_context();
             return;
         };
 
@@ -169,6 +193,14 @@ impl PaperTradingState {
             Err(error) => {
                 self.account_snapshot = None;
                 issues.push(format!("account snapshot: {error}"));
+            }
+        }
+
+        match load_gateway_summary(session_id) {
+            Ok(summary) => self.gateway_summary = summary,
+            Err(error) => {
+                self.gateway_summary = None;
+                issues.push(format!("gateway: {error}"));
             }
         }
 
@@ -209,26 +241,44 @@ impl PaperTradingState {
                 }
             }
             KeyCode::Char('r') => PaperTradingAction::RefreshRequested,
-            KeyCode::Char('s') => self
-                .selected_session()
-                .map(|session| PaperTradingAction::StartSelected(session.id))
-                .unwrap_or(PaperTradingAction::None),
-            KeyCode::Char('a') => self
-                .selected_session()
-                .map(|session| PaperTradingAction::RunSelected(session.id))
-                .unwrap_or(PaperTradingAction::None),
-            KeyCode::Char('x') => self
-                .selected_session()
-                .map(|session| PaperTradingAction::StopSelected(session.id))
-                .unwrap_or(PaperTradingAction::None),
+            KeyCode::Char('g') => {
+                self.selected_session_action(PaperTradingAction::GatewayStartSelected)
+            }
+            KeyCode::Char('o') => {
+                self.selected_session_action(PaperTradingAction::GatewayLoginSelected)
+            }
+            KeyCode::Char('s') => self.selected_session_action(PaperTradingAction::StartSelected),
+            KeyCode::Char('a') => self.selected_session_action(PaperTradingAction::RunSelected),
+            KeyCode::Char('x') => self.selected_session_action(PaperTradingAction::StopSelected),
             _ => PaperTradingAction::None,
         }
+    }
+
+    fn clear_selected_session_context(&mut self) {
+        self.session_events.clear();
+        self.recent_bars.clear();
+        self.account_snapshot = None;
+        self.gateway_summary = None;
+        self.last_refresh_at = None;
+        self.status_message = None;
+    }
+
+    fn selected_session_action(
+        &self,
+        action: impl FnOnce(i64) -> PaperTradingAction,
+    ) -> PaperTradingAction {
+        self.selected_session()
+            .map(|session| action(session.id))
+            .unwrap_or(PaperTradingAction::None)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PaperTradingAccountSummary, PaperTradingAction, PaperTradingState};
+    use super::{
+        PaperTradingAccountSummary, PaperTradingAction, PaperTradingGatewayStatusKind,
+        PaperTradingGatewaySummary, PaperTradingState,
+    };
     use crossterm::event::KeyCode;
     use tradebot_domain::{
         Bar, ContractRoot, InstrumentId, PaperTradingEventLevel, PaperTradingProvider,
@@ -295,6 +345,15 @@ mod tests {
         }
     }
 
+    fn gateway_summary(label: &str) -> PaperTradingGatewaySummary {
+        PaperTradingGatewaySummary {
+            kind: PaperTradingGatewayStatusKind::LoginRequired,
+            status_label: label.to_string(),
+            detail: "gateway reachable but login is still required".to_string(),
+            next_step: "Open https://localhost:5000 and sign in.".to_string(),
+        }
+    }
+
     #[test]
     fn navigates_and_returns_start_run_and_stop_actions() {
         let mut state = PaperTradingState::new(vec![
@@ -304,6 +363,14 @@ mod tests {
 
         assert_eq!(state.handle_key(KeyCode::Char('s')), PaperTradingAction::StartSelected(1));
         assert_eq!(state.handle_key(KeyCode::Char('a')), PaperTradingAction::RunSelected(1));
+        assert_eq!(
+            state.handle_key(KeyCode::Char('g')),
+            PaperTradingAction::GatewayStartSelected(1)
+        );
+        assert_eq!(
+            state.handle_key(KeyCode::Char('o')),
+            PaperTradingAction::GatewayLoginSelected(1)
+        );
         assert_eq!(state.handle_key(KeyCode::Down), PaperTradingAction::SelectionChanged(2));
         assert_eq!(state.selected_index(), 1);
         assert_eq!(state.handle_key(KeyCode::Char('x')), PaperTradingAction::StopSelected(2));
@@ -320,11 +387,13 @@ mod tests {
             |session_id| Ok(vec![event(session_id, "runtime bootstrapped")]),
             |_| Ok(vec![bar()]),
             |_| Ok(Some(snapshot())),
+            |_| Ok(Some(gateway_summary("IBKR LOGIN REQUIRED"))),
         );
 
         assert_eq!(state.selected_session_events().len(), 1);
         assert_eq!(state.selected_recent_bars().len(), 1);
         assert!(state.selected_account_snapshot().is_some());
+        assert_eq!(state.selected_gateway_summary().unwrap().status_label, "IBKR LOGIN REQUIRED");
         assert_eq!(state.selected_session_events()[0].message, "runtime bootstrapped");
         assert!(state.status_message().is_none());
     }
@@ -363,10 +432,12 @@ mod tests {
                     ..snapshot()
                 }))
             },
+            |session_id| Ok(Some(gateway_summary(&format!("gateway-{session_id}")))),
         );
         assert_eq!(state.selected_session_events()[0].session_id, 1);
         assert_eq!(state.selected_recent_bars()[0].volume, 1);
         assert_eq!(state.selected_account_snapshot().unwrap().position_label, "session-1");
+        assert_eq!(state.selected_gateway_summary().unwrap().status_label, "gateway-1");
 
         assert_eq!(state.handle_key(KeyCode::Down), PaperTradingAction::SelectionChanged(2));
 
@@ -383,11 +454,13 @@ mod tests {
                     ..snapshot()
                 }))
             },
+            |session_id| Ok(Some(gateway_summary(&format!("gateway-{session_id}")))),
         );
 
         assert_eq!(state.selected_session().unwrap().id, 2);
         assert_eq!(state.selected_session_events()[0].session_id, 2);
         assert_eq!(state.selected_recent_bars()[0].volume, 2);
         assert_eq!(state.selected_account_snapshot().unwrap().position_label, "session-2");
+        assert_eq!(state.selected_gateway_summary().unwrap().status_label, "gateway-2");
     }
 }

@@ -161,6 +161,7 @@ impl Widget for CandlestickChart<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_fvg_overlay(
     buf: &mut Buffer,
     plot_area: Rect,

@@ -12,11 +12,19 @@ mnq_continuous_symbol = "MNQ.c.0"
 [ibkr]
 # Current app integration uses the local Client Portal Gateway session.
 # It does not use an IBKR API key or OAuth flow yet.
+# Use `tradebot ibkr status` to probe readiness and `tradebot ibkr login`
+# to print the exact local browser URL derived from this API base URL.
+# Optional launcher support for `tradebot ibkr start` is opt-in only.
 gateway_base_url = "https://localhost:5000/v1/api"
 operator_id = "tradebot"
 accept_invalid_tls = true
 request_timeout_seconds = 10
 compete_brokerage_session = false
+# gateway_command = "/Applications/IBKR Gateway/bin/run.sh"
+# gateway_args = ["root/conf.yaml"]
+# gateway_working_directory = "/Applications/IBKR Gateway"
+# gateway_start_timeout_seconds = 15
+# open_login_browser = false
 # account_id = "DU1234567"
 
 [paper_trading]

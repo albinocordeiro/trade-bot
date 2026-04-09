@@ -668,39 +668,39 @@ fn detect_gap(
     if middle.is_bullish() {
         let gap_size = third.low - first.high;
         if gap_size >= min_gap_points {
-            return Some(build_gap(
-                SignalSide::Long,
-                first.high,
-                third.low,
+            return Some(build_gap(GapBuildInput {
+                side: SignalSide::Long,
+                lower_bound: first.high,
+                upper_bound: third.low,
                 gap_size,
-                middle.body_size(),
-                config.entry_level_ratio,
-                setup_bar_index,
-                third.timestamp,
-            ));
+                displacement_points: middle.body_size(),
+                entry_level_ratio: config.entry_level_ratio,
+                detected_on_setup_bar: setup_bar_index,
+                detected_at: third.timestamp,
+            }));
         }
     }
 
     if middle.is_bearish() {
         let gap_size = first.low - third.high;
         if gap_size >= min_gap_points {
-            return Some(build_gap(
-                SignalSide::Short,
-                third.high,
-                first.low,
+            return Some(build_gap(GapBuildInput {
+                side: SignalSide::Short,
+                lower_bound: third.high,
+                upper_bound: first.low,
                 gap_size,
-                middle.body_size(),
-                config.entry_level_ratio,
-                setup_bar_index,
-                third.timestamp,
-            ));
+                displacement_points: middle.body_size(),
+                entry_level_ratio: config.entry_level_ratio,
+                detected_on_setup_bar: setup_bar_index,
+                detected_at: third.timestamp,
+            }));
         }
     }
 
     None
 }
 
-fn build_gap(
+struct GapBuildInput {
     side: SignalSide,
     lower_bound: f64,
     upper_bound: f64,
@@ -709,18 +709,20 @@ fn build_gap(
     entry_level_ratio: f64,
     detected_on_setup_bar: usize,
     detected_at: chrono::DateTime<chrono::Utc>,
-) -> ActiveGap {
-    let entry_level =
-        lower_bound + ((upper_bound - lower_bound) * entry_level_ratio.clamp(0.0, 1.0));
+}
+
+fn build_gap(input: GapBuildInput) -> ActiveGap {
+    let entry_level = input.lower_bound
+        + ((input.upper_bound - input.lower_bound) * input.entry_level_ratio.clamp(0.0, 1.0));
     ActiveGap {
-        detected_at,
-        side,
-        lower_bound,
-        upper_bound,
+        detected_at: input.detected_at,
+        side: input.side,
+        lower_bound: input.lower_bound,
+        upper_bound: input.upper_bound,
         entry_level,
-        gap_size,
-        displacement_points,
-        detected_on_setup_bar,
+        gap_size: input.gap_size,
+        displacement_points: input.displacement_points,
+        detected_on_setup_bar: input.detected_on_setup_bar,
         state: GapState::Pending,
     }
 }

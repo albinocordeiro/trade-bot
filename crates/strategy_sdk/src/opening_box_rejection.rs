@@ -221,12 +221,8 @@ impl Strategy for OpeningBoxRejectionStrategy {
             return None;
         }
 
-        let Some(opening_box) = day.opening_box else {
-            return None;
-        };
-        let Some(prior_rth_levels) = day.prior_rth_levels else {
-            return None;
-        };
+        let opening_box = day.opening_box?;
+        let prior_rth_levels = day.prior_rth_levels?;
 
         let midpoint = opening_box.midpoint();
         let midpoint_tolerance = config.midpoint_tolerance_points.max(0.0);
@@ -399,6 +395,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bar(
         year: i32,
         month: u32,

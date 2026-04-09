@@ -11,7 +11,9 @@ mod topstep_provider;
 mod trading_session;
 
 pub use alert_sink::AlertExecutionSink;
-pub use ibkr_gateway::{IbkrGatewayConfig, IbkrOrderSubmission, IbkrTradingSession};
+pub use ibkr_gateway::{
+    IbkrGatewayConfig, IbkrGatewayReadiness, IbkrOrderSubmission, IbkrTradingSession,
+};
 pub use paper_sink::{PaperExecutionState, SimulatedExecutionSink, SimulatedTrade};
 pub use provider_catalog::{
     TradingCapability, TradingProviderDescriptor, registered_trading_providers,

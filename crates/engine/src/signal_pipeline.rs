@@ -13,6 +13,16 @@ pub struct SignalPipeline {
     roll_policy: QuarterlyRollPolicy,
 }
 
+pub struct SignalPipelineInput<'a> {
+    pub bar: &'a Bar,
+    pub context_bars: &'a [Bar],
+    pub current_position: i32,
+    pub risk_snapshot: RiskSnapshot,
+    pub simulation_settings: &'a SimulationSettings,
+    pub channels: Vec<DeliveryChannel>,
+    pub manual_ack_required: bool,
+}
+
 impl SignalPipeline {
     pub fn new(roll_policy: QuarterlyRollPolicy) -> Self {
         Self { roll_policy }
@@ -23,56 +33,51 @@ impl SignalPipeline {
         strategy: &mut S,
         guard: &G,
         execution_sink: &mut E,
-        bar: &Bar,
-        context_bars: &[Bar],
-        current_position: i32,
-        risk_snapshot: RiskSnapshot,
-        simulation_settings: &SimulationSettings,
-        channels: Vec<DeliveryChannel>,
-        manual_ack_required: bool,
+        input: SignalPipelineInput<'_>,
     ) -> Result<Option<SignalDecision>>
     where
         S: Strategy,
         G: PropRuleGuard,
         E: ExecutionSink,
     {
-        let contract_chain = self.roll_policy.contract_chain_for(bar.root, bar.timestamp);
+        let contract_chain =
+            self.roll_policy.contract_chain_for(input.bar.root, input.bar.timestamp);
         let context = StrategyContext {
             front_month: contract_chain.front_month,
-            current_position,
-            risk_snapshot,
+            current_position: input.current_position,
+            risk_snapshot: input.risk_snapshot,
         };
 
         // Keep the strategy pure with respect to market structure.
-        let Some(decision) = strategy.on_bar(&context, bar) else {
+        let Some(decision) = strategy.on_bar(&context, input.bar) else {
             return Ok(None);
         };
 
-        let stop_loss = decision
-            .stop_loss
-            .or_else(|| simulated_stop_loss(bar.close, decision.signal.side, simulation_settings));
+        let stop_loss = decision.stop_loss.or_else(|| {
+            simulated_stop_loss(input.bar.close, decision.signal.side, input.simulation_settings)
+        });
         let take_profit = decision.take_profit.or_else(|| {
-            simulated_take_profit(bar.close, decision.signal.side, simulation_settings)
+            simulated_take_profit(input.bar.close, decision.signal.side, input.simulation_settings)
         });
 
         // Map the continuous research signal onto the current tradable contract at the boundary.
         let recommendation = TradeRecommendation {
             signal: decision.signal,
             tradable_contract: contract_chain.front_month,
-            entry_reference: bar.close,
+            entry_reference: input.bar.close,
             stop_loss,
             take_profit,
-            manual_ack_required,
-            channels,
+            manual_ack_required: input.manual_ack_required,
+            channels: input.channels,
         };
 
-        let guard_decision = guard.evaluate(&recommendation, bar, &context.risk_snapshot);
+        let guard_decision = guard.evaluate(&recommendation, input.bar, &context.risk_snapshot);
         let execution_report = if guard_decision.allowed {
             execution_sink.execute(
                 &recommendation,
                 ExecutionContext {
-                    trigger_bar: bar,
-                    context_bars,
+                    trigger_bar: input.bar,
+                    context_bars: input.context_bars,
                     risk_snapshot: &context.risk_snapshot,
                 },
             )?

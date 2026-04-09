@@ -9,8 +9,8 @@ use tradebot_domain::{
 };
 use tradebot_engine::{LiveDataRequest, LiveDataSource};
 use tradebot_execution::{
-    IbkrGatewayConfig, IbkrOrderSubmission, IbkrTradingSession, TradingAccountSnapshot,
-    TradingSession, trading_provider_descriptor,
+    IbkrGatewayConfig, IbkrGatewayReadiness, IbkrOrderSubmission, IbkrTradingSession,
+    TradingAccountSnapshot, TradingSession, trading_provider_descriptor,
 };
 use tradebot_storage::StoredPaperTradingSession;
 
@@ -104,6 +104,25 @@ pub(crate) fn submit_manual_order(
 ) -> Result<ProviderOrderSubmission> {
     let mut broker = connect_manual_order_broker(config, session)?;
     Ok(broker.submit_market_order(contract, side, quantity)?.into())
+}
+
+pub(crate) fn probe_provider_readiness(
+    config: &AppConfig,
+    session: &StoredPaperTradingSession,
+) -> Result<Option<IbkrGatewayReadiness>> {
+    match session.provider {
+        TradingProvider::Ibkr => {
+            Ok(Some(connect_ibkr_session(config, session.environment)?.probe_readiness()))
+        }
+        TradingProvider::TopstepX | TradingProvider::Unspecified => Ok(None),
+    }
+}
+
+pub(crate) fn probe_ibkr_gateway_readiness(
+    config: &AppConfig,
+    environment: TradingEnvironment,
+) -> Result<IbkrGatewayReadiness> {
+    Ok(connect_ibkr_session(config, environment)?.probe_readiness())
 }
 
 #[derive(Clone, Copy)]

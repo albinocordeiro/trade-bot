@@ -10,4 +10,4 @@ pub use ports::{
     SignalDecision,
 };
 pub use prop_rules::StaticPropRuleGuard;
-pub use signal_pipeline::SignalPipeline;
+pub use signal_pipeline::{SignalPipeline, SignalPipelineInput};

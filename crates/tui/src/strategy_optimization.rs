@@ -972,6 +972,7 @@ pub(crate) struct OptimizationFieldView {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum OptimizationAction {
     None,
     Redraw,
@@ -1599,21 +1600,6 @@ impl StrategyOptimizationState {
                         self.mode.label()
                     ));
                     OptimizationAction::StartOrResume(self.search_space())
-                } else if self.selected_field == OptimizationField::ReplayIncumbentButton {
-                    let Some(candidate) = self.incumbent_candidate().cloned() else {
-                        self.status_message =
-                            Some("No incumbent is available to replay yet.".to_string());
-                        return OptimizationAction::Redraw;
-                    };
-                    if self.is_running() {
-                        self.status_message = Some(
-                            "Pause the optimizer before replaying the current incumbent."
-                                .to_string(),
-                        );
-                        OptimizationAction::Redraw
-                    } else {
-                        OptimizationAction::ApplyOptimizedCandidate(candidate)
-                    }
                 } else if self.selected_field == OptimizationField::Mode {
                     self.mode = self.mode.next();
                     self.status_message = Some("Changed optimization mode.".to_string());
@@ -3031,6 +3017,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     fn sample_candidate_with_status(
         status: OptimizationCandidateStatus,
         validation_score: f64,

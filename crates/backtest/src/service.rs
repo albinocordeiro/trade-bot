@@ -71,13 +71,15 @@ impl BacktestService {
                 strategy,
                 guard,
                 &mut paper_sink,
-                bar,
-                &context_bars,
-                current_position,
-                risk_snapshot,
-                &config.simulation_settings,
-                config.channels.clone(),
-                config.risk_rules.manual_ack_required,
+                tradebot_engine::SignalPipelineInput {
+                    bar,
+                    context_bars: &context_bars,
+                    current_position,
+                    risk_snapshot,
+                    simulation_settings: &config.simulation_settings,
+                    channels: config.channels.clone(),
+                    manual_ack_required: config.risk_rules.manual_ack_required,
+                },
             )? {
                 generated_signals += 1;
                 if !decision.guard_decision.allowed {

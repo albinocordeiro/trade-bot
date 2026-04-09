@@ -157,7 +157,10 @@ mod tests {
             params: serde_json::json!({}),
         };
 
-        let error = registry.create(&manifest).err().expect("manifest should be rejected");
+        let error = match registry.create(&manifest) {
+            Ok(_) => panic!("manifest should be rejected"),
+            Err(error) => error,
+        };
 
         assert!(error.to_string().contains("unsupported strategy kind"));
     }
@@ -171,7 +174,7 @@ mod tests {
             params: serde_json::json!({ "short_window": 2 }),
         };
 
-        let error = registry.validate(&manifest).err().expect("params should be rejected");
+        let error = registry.validate(&manifest).expect_err("params should be rejected");
 
         assert!(error.to_string().contains("failed to deserialize params"));
     }

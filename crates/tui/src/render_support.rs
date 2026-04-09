@@ -40,6 +40,7 @@ pub(crate) fn tab_bar(active_tab: ActiveTab) -> Tabs<'static> {
     .block(Block::default().borders(Borders::ALL).title("Views"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn status_panel<S, G>(
     replay: &BacktestReplay<S, G>,
     snapshot: &OperatorSnapshot,
@@ -360,6 +361,8 @@ fn paper_trading_controls_line(paper_trading: &PaperTradingState) -> Line<'stati
             Span::raw("  "),
             Span::raw(format!("Account {}", paper_trading_account_status_label(paper_trading))),
             Span::raw("  "),
+            Span::raw(format!("Gateway {}", paper_trading_gateway_status_label(paper_trading))),
+            Span::raw("  "),
             Span::raw(format!(
                 "Runtime {}",
                 paper_trading_runtime_label(paper_trading, session.id)
@@ -371,6 +374,10 @@ fn paper_trading_controls_line(paper_trading: &PaperTradingState) -> Line<'stati
     spans.extend([
         Span::styled("↑/↓", Style::default().fg(Color::Cyan)),
         Span::raw(" change selected session  "),
+        Span::styled("g", Style::default().fg(Color::Cyan)),
+        Span::raw(" gateway start  "),
+        Span::styled("o", Style::default().fg(Color::Cyan)),
+        Span::raw(" open login  "),
         Span::styled("s", Style::default().fg(Color::Cyan)),
         Span::raw(" start  "),
         Span::styled("a", Style::default().fg(Color::Cyan)),
@@ -409,6 +416,13 @@ fn paper_trading_account_status_label(paper_trading: &PaperTradingState) -> Stri
     }
 }
 
+fn paper_trading_gateway_status_label(paper_trading: &PaperTradingState) -> String {
+    paper_trading
+        .selected_gateway_summary()
+        .map(|summary| summary.status_label.clone())
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
 fn paper_trading_runtime_label(paper_trading: &PaperTradingState, session_id: i64) -> String {
     if paper_trading.active_runtime_session_id() == Some(session_id) {
         return paper_trading
@@ -427,9 +441,12 @@ fn paper_trading_runtime_label(paper_trading: &PaperTradingState, session_id: i6
 mod tests {
     use super::{
         paper_trading_account_status_label, paper_trading_controls_line,
-        paper_trading_runtime_label,
+        paper_trading_gateway_status_label, paper_trading_runtime_label,
     };
-    use crate::paper_trading_tab::{PaperTradingAccountSummary, PaperTradingState};
+    use crate::paper_trading_tab::{
+        PaperTradingAccountSummary, PaperTradingGatewayStatusKind, PaperTradingGatewaySummary,
+        PaperTradingState,
+    };
     use tradebot_domain::{
         Bar, ContractRoot, InstrumentId, PaperTradingEventLevel, PaperTradingProvider,
         PaperTradingSessionStatus, Timeframe, TradingEnvironment,
@@ -495,6 +512,15 @@ mod tests {
         }
     }
 
+    fn gateway_summary() -> PaperTradingGatewaySummary {
+        PaperTradingGatewaySummary {
+            kind: PaperTradingGatewayStatusKind::LoginRequired,
+            status_label: "IBKR LOGIN REQUIRED".to_string(),
+            detail: "gateway reachable but login is still required".to_string(),
+            next_step: "Open https://localhost:5000 and sign in.".to_string(),
+        }
+    }
+
     #[test]
     fn paper_trading_controls_line_surfaces_selected_session_telemetry() {
         let mut state =
@@ -503,6 +529,7 @@ mod tests {
             |session_id| Ok(vec![event(session_id, "runtime bootstrapped")]),
             |_| Ok(vec![bar(1), bar(2)]),
             |_| Ok(Some(snapshot())),
+            |_| Ok(Some(gateway_summary())),
         );
         state.mark_runtime_started(7, 4321);
 
@@ -511,6 +538,7 @@ mod tests {
         assert!(rendered.contains("Selected #7 running ibkr paper MNQ 1m"));
         assert!(rendered.contains("Telemetry bars 2 events 1 refresh"));
         assert!(rendered.contains("Account connected DU123456"));
+        assert!(rendered.contains("Gateway IBKR LOGIN REQUIRED"));
         assert!(rendered.contains("Runtime active pid 4321"));
         assert!(rendered.contains("run loop"));
     }
@@ -529,5 +557,12 @@ mod tests {
         let state = PaperTradingState::new(vec![session(7, PaperTradingSessionStatus::Configured)]);
 
         assert_eq!(paper_trading_account_status_label(&state), "snapshot n/a");
+    }
+
+    #[test]
+    fn paper_trading_gateway_status_handles_missing_summary() {
+        let state = PaperTradingState::new(vec![session(7, PaperTradingSessionStatus::Configured)]);
+
+        assert_eq!(paper_trading_gateway_status_label(&state), "n/a");
     }
 }

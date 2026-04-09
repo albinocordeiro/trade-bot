@@ -127,13 +127,15 @@ where
             &mut self.strategy,
             &self.guard,
             &mut self.paper_sink,
-            &bar,
-            &context_bars,
-            current_position,
-            risk_snapshot,
-            &self.config.simulation_settings,
-            self.config.channels.clone(),
-            self.config.risk_rules.manual_ack_required,
+            tradebot_engine::SignalPipelineInput {
+                bar: &bar,
+                context_bars: &context_bars,
+                current_position,
+                risk_snapshot,
+                simulation_settings: &self.config.simulation_settings,
+                channels: self.config.channels.clone(),
+                manual_ack_required: self.config.risk_rules.manual_ack_required,
+            },
         )?;
 
         if !risk_exit_notes.is_empty() {

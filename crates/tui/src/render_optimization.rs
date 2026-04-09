@@ -451,6 +451,7 @@ fn sparkline_points(values: Vec<f64>) -> Vec<u64> {
     values.into_iter().map(|value| (((value - min) / (max - min)) * 100.0).round() as u64).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn selected_candidate_detail_lines(
     objective_label: &str,
     optimization_mode: OptimizationMode,

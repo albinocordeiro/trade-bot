@@ -1,11 +1,15 @@
 use crate::config::AppConfig;
-use crate::provider_runtime::{load_provider_account_snapshot, validate_provider_environment};
+use crate::provider_runtime::{
+    load_provider_account_snapshot, probe_provider_readiness, validate_provider_environment,
+};
 use anyhow::{Context, Result, bail};
 use tradebot_domain::{
     ContractRoot, PaperTradingEventLevel, PaperTradingSessionStatus, SimulationSettings, Timeframe,
     TradingEnvironment, TradingProvider,
 };
-use tradebot_execution::{TradingAccountSnapshot, trading_provider_descriptor};
+use tradebot_execution::{
+    IbkrGatewayReadiness, TradingAccountSnapshot, trading_provider_descriptor,
+};
 use tradebot_storage::{
     PaperTradingSessionRecord, SqliteRepository, StoredOptimizedStrategyResult,
     StoredPaperTradingSession,
@@ -100,31 +104,51 @@ pub(super) fn start_paper_trading_session(
         bail!("paper session {session_id} was not found");
     };
 
-    let start_result = match load_provider_account_snapshot(config, &session) {
-        Ok(Some(snapshot)) => {
-            let updated = repository.update_paper_trading_session_status(
-                session_id,
-                PaperTradingSessionStatus::Running,
-                None,
-            )?;
-            let Some(updated) = updated else {
-                bail!("paper session {session_id} disappeared during start");
-            };
-            repository.record_paper_trading_session_event(
-                session_id,
-                PaperTradingEventLevel::Info,
-                &format_account_snapshot_event(&snapshot),
-            )?;
-            Ok(updated)
+    let start_result = match probe_provider_readiness(config, &session) {
+        Ok(Some(readiness)) if !readiness.is_ready() => {
+            match format_retryable_start_message(config, &readiness) {
+                Ok(message) => {
+                    record_retryable_start_block(repository, session_id, &message)?;
+                    bail!("{message}");
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    record_session_start_failure(repository, session_id, &message)?;
+                    Err(error)
+                }
+            }
         }
-        Ok(None) => {
-            let message = format!(
-                "provider '{}' is not startable yet; implement its adapter before starting sessions",
-                session.provider
-            );
-            record_session_start_failure(repository, session_id, &message)?;
-            bail!("{message}");
-        }
+        Ok(_) => match load_provider_account_snapshot(config, &session) {
+            Ok(Some(snapshot)) => {
+                let updated = repository.update_paper_trading_session_status(
+                    session_id,
+                    PaperTradingSessionStatus::Running,
+                    None,
+                )?;
+                let Some(updated) = updated else {
+                    bail!("paper session {session_id} disappeared during start");
+                };
+                repository.record_paper_trading_session_event(
+                    session_id,
+                    PaperTradingEventLevel::Info,
+                    &format_account_snapshot_event(&snapshot),
+                )?;
+                Ok(updated)
+            }
+            Ok(None) => {
+                let message = format!(
+                    "provider '{}' is not startable yet; implement its adapter before starting sessions",
+                    session.provider
+                );
+                record_session_start_failure(repository, session_id, &message)?;
+                bail!("{message}");
+            }
+            Err(error) => {
+                let message = error.to_string();
+                record_session_start_failure(repository, session_id, &message)?;
+                Err(error)
+            }
+        },
         Err(error) => {
             let message = error.to_string();
             record_session_start_failure(repository, session_id, &message)?;
@@ -151,6 +175,54 @@ fn record_session_start_failure(
         &format!("Session start failed: {message}"),
     )?;
     Ok(())
+}
+
+fn record_retryable_start_block(
+    repository: &SqliteRepository,
+    session_id: i64,
+    message: &str,
+) -> Result<()> {
+    repository.update_paper_trading_session_status(
+        session_id,
+        PaperTradingSessionStatus::Configured,
+        Some(message),
+    )?;
+    repository.record_paper_trading_session_event(
+        session_id,
+        PaperTradingEventLevel::Warning,
+        &format!("Session start blocked until IBKR prerequisites are met: {message}"),
+    )?;
+    Ok(())
+}
+
+fn format_retryable_start_message(
+    config: &AppConfig,
+    readiness: &IbkrGatewayReadiness,
+) -> Result<String> {
+    let login_url = config.ibkr_config().login_url()?;
+    Ok(match readiness {
+        IbkrGatewayReadiness::Unreachable { .. } => format!(
+            "IBKR Client Portal Gateway is unreachable. Start the local gateway, open {login_url}, sign in on this machine, then retry."
+        ),
+        IbkrGatewayReadiness::LoginRequired { .. } => format!(
+            "IBKR Client Portal Gateway is reachable but not authenticated. Open {login_url}, sign in on this machine, then retry."
+        ),
+        IbkrGatewayReadiness::AuthenticatedUnknownContext { details } => format!(
+            "IBKR authenticated, but trade-bot could not verify the account context yet: {details}. Open {login_url}, confirm the intended account context, then retry."
+        ),
+        IbkrGatewayReadiness::WrongEnvironment { expected, actual } => format!(
+            "IBKR gateway is authenticated to '{}' but this paper session expects '{}'. Open {login_url}, sign in with the correct account context, then retry.",
+            actual.as_str(),
+            expected.as_str()
+        ),
+        IbkrGatewayReadiness::AccountMismatch { configured_account, observed_accounts } => format!(
+            "IBKR gateway account context does not include configured account '{}'. Observed accounts: {:?}. Update [ibkr].account_id or sign in to expose the correct account, then retry.",
+            configured_account, observed_accounts
+        ),
+        IbkrGatewayReadiness::Ready { .. } => {
+            "IBKR gateway prerequisites are satisfied.".to_string()
+        }
+    })
 }
 
 pub(super) fn load_required_paper_session(
@@ -241,8 +313,8 @@ pub(super) fn stop_paper_trading_session(
 #[cfg(test)]
 mod tests {
     use super::{
-        create_paper_trading_session_from_optimized_strategy, start_paper_trading_session,
-        stop_paper_trading_session,
+        create_paper_trading_session_from_optimized_strategy, format_retryable_start_message,
+        record_retryable_start_block, start_paper_trading_session, stop_paper_trading_session,
     };
     use crate::config::AppConfig;
     use chrono::Utc;
@@ -250,6 +322,7 @@ mod tests {
     use tradebot_domain::{
         PaperTradingEventLevel, PaperTradingProvider, PaperTradingSessionStatus, TradingEnvironment,
     };
+    use tradebot_execution::IbkrGatewayReadiness;
     use tradebot_storage::{
         OptimizedStrategyResultRecord, PaperTradingSessionRecord, SqliteRepository,
     };
@@ -341,6 +414,48 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].level, PaperTradingEventLevel::Info);
         assert_eq!(events[0].message, "Paper session marked as stopped by the operator.");
+
+        drop(repository);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn retryable_ibkr_start_blocks_keep_session_configured_and_record_warning() {
+        let path = temporary_sqlite_path("paper-start-retryable-prereq");
+        let repository = SqliteRepository::new(&path).expect("temporary sqlite repository");
+        let session = repository
+            .create_paper_trading_session(&sample_session_record(
+                PaperTradingSessionStatus::Configured,
+                PaperTradingProvider::Ibkr,
+                TradingEnvironment::Paper,
+            ))
+            .expect("paper session");
+
+        let message = format_retryable_start_message(
+            &AppConfig::default(),
+            &IbkrGatewayReadiness::LoginRequired {
+                authenticated: false,
+                connected: true,
+                message: Some("reauthentication required".to_string()),
+            },
+        )
+        .expect("retryable message");
+        record_retryable_start_block(&repository, session.id, &message).expect("retryable block");
+
+        let updated = repository
+            .load_paper_trading_session(session.id)
+            .expect("reload session")
+            .expect("persisted session");
+        assert_eq!(updated.status, PaperTradingSessionStatus::Configured);
+        assert_eq!(updated.latest_error.as_deref(), Some(message.as_str()));
+
+        let events = repository
+            .load_paper_trading_session_events(session.id, 5)
+            .expect("load retryable events");
+        assert_eq!(events[0].level, PaperTradingEventLevel::Warning);
+        assert!(
+            events[0].message.contains("Session start blocked until IBKR prerequisites are met")
+        );
 
         drop(repository);
         let _ = fs::remove_file(path);

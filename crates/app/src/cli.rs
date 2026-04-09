@@ -63,6 +63,10 @@ pub enum Command {
         #[command(subcommand)]
         command: PaperCommand,
     },
+    Ibkr {
+        #[command(subcommand)]
+        command: IbkrCommand,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -113,6 +117,24 @@ pub enum PaperCommand {
     Stop {
         #[arg(long)]
         session_id: i64,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum IbkrCommand {
+    Status {
+        #[arg(long, value_enum)]
+        environment: Option<CliTradingEnvironment>,
+    },
+    Start {
+        #[arg(long, value_enum)]
+        environment: Option<CliTradingEnvironment>,
+        #[arg(long)]
+        open: bool,
+    },
+    Login {
+        #[arg(long)]
+        open: bool,
     },
 }
 

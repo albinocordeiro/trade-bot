@@ -226,17 +226,20 @@ impl LivePaperRuntime {
         // exact decision logic already exercised by replay and backtest.
         let current_position =
             state_after_mtm.position.as_ref().map(position_quantity).unwrap_or_default();
+        let context_bars = self.recent_bars.iter().cloned().collect::<Vec<_>>();
         let decision = self.pipeline.process_bar(
             &mut self.strategy,
             &self.guard,
             &mut self.paper_sink,
-            &bar,
-            &self.recent_bars.iter().cloned().collect::<Vec<_>>(),
-            current_position,
-            build_risk_snapshot(&state_after_mtm, &self.risk_rules),
-            &self.simulation_settings,
-            self.channels.clone(),
-            self.manual_ack_required,
+            tradebot_engine::SignalPipelineInput {
+                bar: &bar,
+                context_bars: &context_bars,
+                current_position,
+                risk_snapshot: build_risk_snapshot(&state_after_mtm, &self.risk_rules),
+                simulation_settings: &self.simulation_settings,
+                channels: self.channels.clone(),
+                manual_ack_required: self.manual_ack_required,
+            },
         )?;
         let state_after_signal = self.paper_sink.snapshot();
         routed_orders += self.route_position_transition(
@@ -809,7 +812,7 @@ mod tests {
         .unwrap();
         runtime.bootstrap(&mut broker).unwrap();
 
-        let error = runtime.poll_once(&mut broker).err().expect("mismatch should fail");
+        let error = runtime.poll_once(&mut broker).expect_err("mismatch should fail");
 
         assert!(error.to_string().contains("broker position mismatch"));
     }

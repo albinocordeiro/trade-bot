@@ -130,17 +130,20 @@ pub(super) fn run_signal_replay(
         }
         let context_bars = recent_bars.iter().cloned().collect::<Vec<_>>();
         let risk = RiskSnapshot::flat(rules.max_contracts, rules.daily_loss_limit);
+        let simulation_settings = SimulationSettings::default();
         let Some(decision) = pipeline.process_bar(
             &mut strategy,
             &guard,
             &mut sink,
-            &bar,
-            &context_bars,
-            0,
-            risk,
-            &SimulationSettings::default(),
-            channels.clone(),
-            rules.manual_ack_required,
+            tradebot_engine::SignalPipelineInput {
+                bar: &bar,
+                context_bars: &context_bars,
+                current_position: 0,
+                risk_snapshot: risk,
+                simulation_settings: &simulation_settings,
+                channels: channels.clone(),
+                manual_ack_required: rules.manual_ack_required,
+            },
         )?
         else {
             continue;
@@ -205,6 +208,7 @@ fn configured_alert_sink(config: &AppConfig) -> AlertExecutionSink {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_tui_replay(
     root: ContractRoot,
     timeframe: Timeframe,
@@ -292,6 +296,7 @@ pub(super) fn run_tui_replay(
         |session_id| repository.load_paper_trading_session_events(session_id, 20),
         |session_id| paper::load_recent_bars_for_tui(repository, config, session_id, 80),
         |session_id| paper::load_account_snapshot_for_tui(repository, config, session_id),
+        |session_id| paper::load_gateway_summary_for_tui(repository, config, session_id),
         |entry| {
             paper::create_paper_trading_session_from_optimized_strategy(
                 repository,
@@ -302,6 +307,8 @@ pub(super) fn run_tui_replay(
                 "tui_leaderboard",
             )
         },
+        |session_id| paper::start_gateway_for_tui(repository, config, session_id),
+        |session_id| paper::open_gateway_login_for_tui(repository, config, session_id),
         |session_id| paper::start_paper_trading_session_for_tui(repository, config, session_id),
         |session_id| paper::spawn_paper_runtime_for_tui(config, session_id, 5, 200),
         |session_id| paper::stop_paper_trading_session(repository, session_id),

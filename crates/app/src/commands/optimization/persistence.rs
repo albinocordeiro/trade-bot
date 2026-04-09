@@ -204,6 +204,7 @@ pub(super) fn persist_incumbent_generation_runs(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn persist_optimizer_diagnostic_run(
     repository: &SqliteRepository,
     runtime: &EvolutionRuntime,
@@ -385,7 +386,7 @@ pub(super) fn candidate_health_score(candidate: &OptimizationCandidate) -> usize
         score += 1;
     }
     if candidate_exit_ratio(candidate).is_some_and(|ratio| {
-        ratio >= MIN_EXIT_REWARD_TO_RISK_RATIO && ratio <= MAX_EXIT_REWARD_TO_RISK_RATIO
+        (MIN_EXIT_REWARD_TO_RISK_RATIO..=MAX_EXIT_REWARD_TO_RISK_RATIO).contains(&ratio)
     }) {
         score += 1;
     }
@@ -405,7 +406,7 @@ pub(super) fn candidate_promotion_ready(candidate: &OptimizationCandidate) -> bo
         && candidate.test_profit_factor > 1.0
         && candidate.test_expectancy > 0.0
         && candidate_exit_ratio(candidate).is_some_and(|ratio| {
-            ratio >= MIN_EXIT_REWARD_TO_RISK_RATIO && ratio <= MAX_EXIT_REWARD_TO_RISK_RATIO
+            (MIN_EXIT_REWARD_TO_RISK_RATIO..=MAX_EXIT_REWARD_TO_RISK_RATIO).contains(&ratio)
         })
 }
 

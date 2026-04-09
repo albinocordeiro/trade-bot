@@ -1,11 +1,15 @@
 use crate::cli::PaperCommand;
+use crate::commands::ibkr::{readiness_detail, readiness_next_step};
 use crate::config::AppConfig;
 use crate::provider_runtime::{load_provider_account_snapshot, load_provider_recent_bars};
 use anyhow::{Result, bail};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use tradebot_domain::{Bar, OrderSide, Timeframe, TradingEnvironment, TradingProvider};
+use tradebot_execution::IbkrGatewayReadiness;
 use tradebot_storage::SqliteRepository;
-use tradebot_tui::PaperTradingAccountSummary;
+use tradebot_tui::{
+    PaperTradingAccountSummary, PaperTradingGatewayStatusKind, PaperTradingGatewaySummary,
+};
 
 mod display;
 mod runtime;
@@ -265,6 +269,78 @@ pub(super) fn load_account_snapshot_for_tui(
     }))
 }
 
+pub(super) fn load_gateway_summary_for_tui(
+    repository: &SqliteRepository,
+    config: &AppConfig,
+    session_id: i64,
+) -> Result<Option<PaperTradingGatewaySummary>> {
+    let session = load_required_paper_session(repository, session_id)?;
+    let Some(readiness) = crate::provider_runtime::probe_provider_readiness(config, &session)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(gateway_summary_from_readiness(&readiness, &config.ibkr_config().login_url()?)))
+}
+
+pub(super) fn start_gateway_for_tui(
+    repository: &SqliteRepository,
+    config: &AppConfig,
+    session_id: i64,
+) -> Result<String> {
+    let session = load_required_paper_session(repository, session_id)?;
+    if session.provider != TradingProvider::Ibkr {
+        bail!("gateway start is only available for IBKR sessions, found '{}'", session.provider);
+    }
+
+    let (snapshot, launch_note) =
+        crate::commands::ibkr::start_gateway_for_environment(config, session.environment, false)?;
+    let launch_note = launch_note.unwrap_or_else(|| "IBKR gateway start skipped.".to_string());
+    Ok(format!("{launch_note} {}", readiness_next_step(&snapshot.readiness, &snapshot.login_url)))
+}
+
+pub(super) fn open_gateway_login_for_tui(
+    repository: &SqliteRepository,
+    config: &AppConfig,
+    session_id: i64,
+) -> Result<String> {
+    let session = load_required_paper_session(repository, session_id)?;
+    if session.provider != TradingProvider::Ibkr {
+        bail!("gateway login is only available for IBKR sessions, found '{}'", session.provider);
+    }
+
+    let login_url = crate::commands::ibkr::login_guidance_with_optional_open(config, true)?;
+    Ok(format!("Opened IBKR login guidance for this machine: {login_url}"))
+}
+
+fn gateway_summary_from_readiness(
+    readiness: &IbkrGatewayReadiness,
+    login_url: &str,
+) -> PaperTradingGatewaySummary {
+    let (kind, status_label) = match readiness {
+        IbkrGatewayReadiness::Unreachable { .. } => {
+            (PaperTradingGatewayStatusKind::Unreachable, "IBKR GATEWAY DOWN")
+        }
+        IbkrGatewayReadiness::LoginRequired { .. } => {
+            (PaperTradingGatewayStatusKind::LoginRequired, "IBKR LOGIN REQUIRED")
+        }
+        IbkrGatewayReadiness::AuthenticatedUnknownContext { .. } => {
+            (PaperTradingGatewayStatusKind::UnknownContext, "IBKR VERIFY CONTEXT")
+        }
+        IbkrGatewayReadiness::WrongEnvironment { .. }
+        | IbkrGatewayReadiness::AccountMismatch { .. } => {
+            (PaperTradingGatewayStatusKind::Mismatch, "IBKR CONTEXT MISMATCH")
+        }
+        IbkrGatewayReadiness::Ready { .. } => (PaperTradingGatewayStatusKind::Ready, "IBKR READY"),
+    };
+
+    PaperTradingGatewaySummary {
+        kind,
+        status_label: status_label.to_string(),
+        detail: readiness_detail(readiness),
+        next_step: readiness_next_step(readiness, login_url),
+    }
+}
+
 pub(super) fn spawn_paper_runtime_for_tui(
     config: &AppConfig,
     session_id: i64,
@@ -294,4 +370,27 @@ pub(super) fn spawn_paper_runtime_for_tui(
         .stderr(Stdio::null());
 
     Ok(command.spawn()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gateway_summary_from_readiness;
+    use tradebot_domain::TradingEnvironment;
+    use tradebot_execution::IbkrGatewayReadiness;
+    use tradebot_tui::PaperTradingGatewayStatusKind;
+
+    #[test]
+    fn gateway_summary_maps_context_mismatch_to_mismatch_badge() {
+        let summary = gateway_summary_from_readiness(
+            &IbkrGatewayReadiness::WrongEnvironment {
+                expected: TradingEnvironment::Paper,
+                actual: TradingEnvironment::Live,
+            },
+            "https://localhost:5000",
+        );
+
+        assert_eq!(summary.kind, PaperTradingGatewayStatusKind::Mismatch);
+        assert_eq!(summary.status_label, "IBKR CONTEXT MISMATCH");
+        assert!(summary.next_step.contains("https://localhost:5000"));
+    }
 }

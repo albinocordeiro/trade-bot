@@ -37,7 +37,7 @@ pub fn draw_signal_feed(
     let card_areas =
         Layout::default().direction(Direction::Vertical).constraints(constraints).split(area);
 
-    for (card, card_area) in cards.iter().zip(card_areas.into_iter()) {
+    for (card, card_area) in cards.iter().zip(card_areas.iter()) {
         draw_signal_card(frame, *card_area, card);
     }
 }
@@ -142,11 +142,11 @@ fn build_candle_plot(card: &StoredSignalCard, width: usize) -> Vec<String> {
             '▓'
         };
 
-        for row in high.min(low)..=high.max(low) {
-            grid[row][column] = wick_char;
+        for row in grid.iter_mut().take(high.max(low) + 1).skip(high.min(low)) {
+            row[column] = wick_char;
         }
-        for row in body_top..=body_bottom {
-            grid[row][column] = body_char;
+        for row in grid.iter_mut().take(body_bottom + 1).skip(body_top) {
+            row[column] = body_char;
         }
     }
 

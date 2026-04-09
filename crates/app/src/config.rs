@@ -16,7 +16,7 @@ use tradebot_strategy_sdk::{
     TradeManagementConfig,
 };
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub storage: StorageConfig,
@@ -110,21 +110,6 @@ impl AppConfig {
     }
 }
 
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            storage: StorageConfig::default(),
-            market_data: MarketDataConfig::default(),
-            databento: DatabentoConfig::default(),
-            ibkr: IbkrConfig::default(),
-            paper_trading: PaperTradingConfig::default(),
-            strategy: StrategyConfig::default(),
-            risk: RiskConfig::default(),
-            secrets: SecretConfig::default(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
@@ -185,6 +170,11 @@ pub struct IbkrConfig {
     pub accept_invalid_tls: bool,
     pub request_timeout_seconds: u64,
     pub compete_brokerage_session: bool,
+    pub gateway_command: Option<String>,
+    pub gateway_args: Vec<String>,
+    pub gateway_working_directory: Option<PathBuf>,
+    pub gateway_start_timeout_seconds: u64,
+    pub open_login_browser: bool,
 }
 
 impl Default for IbkrConfig {
@@ -196,7 +186,30 @@ impl Default for IbkrConfig {
             accept_invalid_tls: true,
             request_timeout_seconds: 10,
             compete_brokerage_session: false,
+            gateway_command: None,
+            gateway_args: Vec::new(),
+            gateway_working_directory: None,
+            gateway_start_timeout_seconds: 15,
+            open_login_browser: false,
         }
+    }
+}
+
+impl IbkrConfig {
+    pub fn gateway_origin(&self) -> Result<String> {
+        gateway_origin_from_base_url(&self.gateway_base_url)
+    }
+
+    pub fn login_url(&self) -> Result<String> {
+        self.gateway_origin()
+    }
+
+    pub fn gateway_start_timeout_seconds(&self) -> u64 {
+        self.gateway_start_timeout_seconds.max(1)
+    }
+
+    pub fn should_open_login_browser(&self, cli_override: bool) -> bool {
+        cli_override || self.open_login_browser
     }
 }
 
@@ -216,6 +229,27 @@ impl Default for PaperTradingConfig {
             market_data_source: None,
         }
     }
+}
+
+fn gateway_origin_from_base_url(base_url: &str) -> Result<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let Some(scheme_separator) = trimmed.find("://") else {
+        return Err(anyhow!(
+            "IBKR gateway_base_url '{}' must include a URL scheme such as https://",
+            base_url
+        ));
+    };
+
+    let path_start = trimmed[scheme_separator + 3..]
+        .find('/')
+        .map(|relative_index| scheme_separator + 3 + relative_index)
+        .unwrap_or(trimmed.len());
+    let origin = &trimmed[..path_start];
+    if origin.is_empty() || origin.ends_with("://") {
+        return Err(anyhow!("IBKR gateway_base_url '{}' does not contain a valid host", base_url));
+    }
+
+    Ok(origin.to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -631,6 +665,11 @@ mod tests {
             accept_invalid_tls = false
             request_timeout_seconds = 25
             compete_brokerage_session = true
+            gateway_command = "/Applications/IBKR Gateway/bin/run.sh"
+            gateway_args = ["root/conf.yaml"]
+            gateway_working_directory = "/Applications/IBKR Gateway"
+            gateway_start_timeout_seconds = 30
+            open_login_browser = true
 
             [paper_trading]
             default_provider = "topstepx"
@@ -666,6 +705,17 @@ mod tests {
         assert!(!config.ibkr.accept_invalid_tls);
         assert_eq!(config.ibkr.request_timeout_seconds, 25);
         assert!(config.ibkr.compete_brokerage_session);
+        assert_eq!(
+            config.ibkr.gateway_command.as_deref(),
+            Some("/Applications/IBKR Gateway/bin/run.sh")
+        );
+        assert_eq!(config.ibkr.gateway_args, vec!["root/conf.yaml".to_string()]);
+        assert_eq!(
+            config.ibkr.gateway_working_directory.as_deref(),
+            Some(std::path::Path::new("/Applications/IBKR Gateway"))
+        );
+        assert_eq!(config.ibkr.gateway_start_timeout_seconds(), 30);
+        assert!(config.ibkr.open_login_browser);
         assert_eq!(config.default_paper_trading_provider(), PaperTradingProvider::TopstepX);
         assert_eq!(config.default_paper_trading_environment(), TradingEnvironment::Live);
         assert_eq!(config.paper_trading_market_data_source(), "databento_live");
@@ -718,6 +768,20 @@ mod tests {
         assert_eq!(config.ibkr.account_id.as_deref(), Some("DU7654321"));
         assert_eq!(config.default_paper_trading_provider(), PaperTradingProvider::Ibkr);
         assert_eq!(config.default_paper_trading_environment(), TradingEnvironment::Evaluation);
+    }
+
+    #[test]
+    fn derives_ibkr_gateway_origin_and_login_url_from_base_url() {
+        let config = toml::from_str::<AppConfig>(
+            r#"
+            [ibkr]
+            gateway_base_url = "https://localhost:5001/v1/api/"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.ibkr.gateway_origin().unwrap(), "https://localhost:5001");
+        assert_eq!(config.ibkr.login_url().unwrap(), "https://localhost:5001");
     }
 
     #[test]
@@ -867,8 +931,7 @@ mod tests {
             entry_model = "standard_retest"
             "#,
         )
-        .err()
-        .expect("mixed manifest config should be rejected");
+        .expect_err("mixed manifest config should be rejected");
 
         assert!(error.to_string().contains("cannot mix explicit params"));
     }

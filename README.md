@@ -224,6 +224,10 @@ cargo run -p tradebot-app -- --database /tmp/tradebot.sqlite tui
 IBKR paper-trading workflow:
 
 ```bash
+cargo run -p tradebot-app -- --config tradebot.toml ibkr status
+cargo run -p tradebot-app -- --config tradebot.toml ibkr start
+cargo run -p tradebot-app -- --config tradebot.toml ibkr login
+cargo run -p tradebot-app -- --config tradebot.toml ibkr login --open
 cargo run -p tradebot-app -- --config tradebot.toml paper list
 cargo run -p tradebot-app -- --config tradebot.toml paper status --session-id <id>
 cargo run -p tradebot-app -- --config tradebot.toml paper bars --session-id <id> --timeframe one-minute --limit 20
@@ -233,10 +237,12 @@ cargo run -p tradebot-app -- --config tradebot.toml paper stop --session-id <id>
 ```
 
 You can run the same start/monitor flow from the TUI: create the session from `Leaderboard`, switch
-to `Paper Trading`, press `s` to load the session context, `r` to refresh the latest telemetry, and
-`a` to launch the same CLI `paper run` loop without introducing a second polling implementation. Use
-the detail pane as the operator checkpoint: confirm account connection, feed freshness, latest
-signal/order status, and recent session events before you let the runtime keep polling.
+to `Paper Trading`, press `g` to best-effort start the configured IBKR gateway, `o` to open the
+local login page, `s` to load the session context, `r` to refresh the latest telemetry, and `a` to
+launch the same CLI `paper run` loop without introducing a second polling implementation. Use the
+detail pane as the operator checkpoint: confirm account connection, feed freshness, latest
+signal/order status, IBKR gateway readiness hints, and recent session events before you let the
+runtime keep polling.
 
 Run the workspace tests without `just`:
 

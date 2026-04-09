@@ -35,6 +35,7 @@ pub(super) fn evaluate_training_objective(
     Ok(TrainingObjectiveSummary { candidate_index, objective_value })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_candidate(
     candidate_index: usize,
     config: ReplayStrategyConfig,
@@ -242,7 +243,7 @@ pub(super) fn build_generation_population(
                     search_space,
                     random_candidate_config(search_space, seed),
                 ),
-                2 | 3 | 4 | 5 => {
+                2..=5 => {
                     let parent = normalized_seed_candidates
                         [(*seed as usize) % normalized_seed_candidates.len()];
                     normalize_candidate_to_search_space(

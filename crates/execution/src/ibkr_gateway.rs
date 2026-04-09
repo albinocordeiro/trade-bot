@@ -40,6 +40,33 @@ impl Default for IbkrGatewayConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IbkrGatewayReadiness {
+    Unreachable { details: String },
+    LoginRequired { authenticated: bool, connected: bool, message: Option<String> },
+    AuthenticatedUnknownContext { details: String },
+    WrongEnvironment { expected: TradingEnvironment, actual: TradingEnvironment },
+    AccountMismatch { configured_account: String, observed_accounts: Vec<String> },
+    Ready { account_id: String },
+}
+
+impl IbkrGatewayReadiness {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Unreachable { .. } => "unreachable",
+            Self::LoginRequired { .. } => "login_required",
+            Self::AuthenticatedUnknownContext { .. } => "authenticated_unknown_context",
+            Self::WrongEnvironment { .. } => "wrong_environment",
+            Self::AccountMismatch { .. } => "account_mismatch",
+            Self::Ready { .. } => "ready",
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+}
+
 pub struct IbkrTradingSession {
     config: IbkrGatewayConfig,
     environment: TradingEnvironment,
@@ -163,6 +190,153 @@ impl IbkrTradingSession {
             .context("GET /iserver/marketdata/history returned an unexpected response body")
     }
 
+    pub fn probe_readiness(&self) -> IbkrGatewayReadiness {
+        let auth_status = match self.auth_status() {
+            Ok(status) => status,
+            Err(error) => {
+                return IbkrGatewayReadiness::Unreachable { details: format!("{error:#}") };
+            }
+        };
+
+        if !auth_status.authenticated || !auth_status.connected {
+            return IbkrGatewayReadiness::LoginRequired {
+                authenticated: auth_status.authenticated,
+                connected: auth_status.connected,
+                message: normalize_optional_text(auth_status.message),
+            };
+        }
+
+        let brokerage_accounts = match self.brokerage_accounts() {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                return IbkrGatewayReadiness::AuthenticatedUnknownContext {
+                    details: format!(
+                        "IBKR authenticated, but account visibility could not be loaded from /iserver/accounts: {error:#}"
+                    ),
+                };
+            }
+        };
+
+        let portfolio_accounts = match self.portfolio_accounts() {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                return IbkrGatewayReadiness::AuthenticatedUnknownContext {
+                    details: format!(
+                        "IBKR authenticated, but account visibility could not be loaded from /portfolio/accounts: {error:#}"
+                    ),
+                };
+            }
+        };
+
+        if brokerage_accounts.is_paper.is_none() {
+            return IbkrGatewayReadiness::AuthenticatedUnknownContext {
+                details: "IBKR authenticated, but the gateway did not report whether the active session is paper or live.".to_string(),
+            };
+        }
+
+        if let Some(readiness) = self.probe_environment_mismatch(&brokerage_accounts) {
+            return readiness;
+        }
+
+        match self.probe_account_context(&brokerage_accounts, &portfolio_accounts) {
+            Ok(account_id) => IbkrGatewayReadiness::Ready { account_id },
+            Err(readiness) => readiness,
+        }
+    }
+
+    fn probe_environment_mismatch(
+        &self,
+        brokerage_accounts: &IbkrBrokerageAccountsResponse,
+    ) -> Option<IbkrGatewayReadiness> {
+        let actual = match brokerage_accounts.is_paper {
+            Some(true) => TradingEnvironment::Paper,
+            Some(false) => TradingEnvironment::Live,
+            None => return Some(IbkrGatewayReadiness::AuthenticatedUnknownContext {
+                details: "IBKR authenticated, but the gateway did not report whether the active session is paper or live.".to_string(),
+            }),
+        };
+
+        match self.environment {
+            TradingEnvironment::Paper if actual != TradingEnvironment::Paper => {
+                Some(IbkrGatewayReadiness::WrongEnvironment { expected: self.environment, actual })
+            }
+            TradingEnvironment::Live if actual != TradingEnvironment::Live => {
+                Some(IbkrGatewayReadiness::WrongEnvironment { expected: self.environment, actual })
+            }
+            TradingEnvironment::Evaluation => None,
+            _ => None,
+        }
+    }
+
+    fn probe_account_context(
+        &self,
+        brokerage_accounts: &IbkrBrokerageAccountsResponse,
+        portfolio_accounts: &[IbkrPortfolioAccount],
+    ) -> std::result::Result<String, IbkrGatewayReadiness> {
+        let configured_account = normalize_optional_text(self.config.account_id.clone());
+        let selected_account = normalize_optional_text(brokerage_accounts.selected_account.clone());
+        let accessible_accounts = sanitized_accounts(&brokerage_accounts.accounts);
+        let visible_accounts =
+            portfolio_accounts.iter().map(|account| account.account_id.clone()).collect::<Vec<_>>();
+        let visible_accounts = sanitized_accounts(&visible_accounts);
+        let observed_accounts = merge_observed_accounts(
+            &accessible_accounts,
+            &visible_accounts,
+            selected_account.as_deref(),
+        );
+
+        if let Some(configured_account) = configured_account.as_deref() {
+            if !accessible_accounts.is_empty()
+                && !accessible_accounts.iter().any(|account| account == configured_account)
+            {
+                return Err(IbkrGatewayReadiness::AccountMismatch {
+                    configured_account: configured_account.to_string(),
+                    observed_accounts,
+                });
+            }
+
+            if !visible_accounts.is_empty()
+                && !visible_accounts.iter().any(|account| account == configured_account)
+            {
+                return Err(IbkrGatewayReadiness::AccountMismatch {
+                    configured_account: configured_account.to_string(),
+                    observed_accounts,
+                });
+            }
+
+            if accessible_accounts.is_empty()
+                && visible_accounts.is_empty()
+                && selected_account
+                    .as_deref()
+                    .is_some_and(|selected_account| selected_account != configured_account)
+            {
+                return Err(IbkrGatewayReadiness::AccountMismatch {
+                    configured_account: configured_account.to_string(),
+                    observed_accounts,
+                });
+            }
+        }
+
+        let has_account_evidence = selected_account.is_some()
+            || !accessible_accounts.is_empty()
+            || !visible_accounts.is_empty();
+        if !has_account_evidence {
+            return Err(IbkrGatewayReadiness::AuthenticatedUnknownContext {
+                details: "IBKR authenticated, but the gateway did not return any account visibility or selection data.".to_string(),
+            });
+        }
+
+        configured_account
+            .or(selected_account)
+            .or_else(|| accessible_accounts.first().cloned())
+            .or_else(|| visible_accounts.first().cloned())
+            .ok_or_else(|| IbkrGatewayReadiness::AuthenticatedUnknownContext {
+                details:
+                    "IBKR authenticated, but trade-bot could not resolve an account from the returned context."
+                        .to_string(),
+            })
+    }
+
     fn ensure_authenticated(&self) -> Result<IbkrAuthStatus> {
         let initial_status = self.auth_status()?;
         if initial_status.authenticated && initial_status.connected {
@@ -202,7 +376,7 @@ impl IbkrTradingSession {
             .filter(|account_id| !account_id.trim().is_empty())
             .map(str::to_string);
 
-        let accessible_accounts = brokerage_accounts.accounts.iter().cloned().collect::<Vec<_>>();
+        let accessible_accounts = brokerage_accounts.accounts.to_vec();
         let visible_portfolio_accounts =
             portfolio_accounts.iter().map(|account| account.account_id.clone()).collect::<Vec<_>>();
 
@@ -760,6 +934,42 @@ fn div_ceil(dividend: usize, divisor: usize) -> usize {
     dividend.div_ceil(divisor)
 }
 
+fn normalize_optional_text(value: Option<String>) -> Option<String> {
+    value.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn sanitized_accounts(accounts: &[String]) -> Vec<String> {
+    accounts
+        .iter()
+        .filter_map(|account| normalize_optional_text(Some(account.clone())))
+        .collect::<Vec<_>>()
+}
+
+fn merge_observed_accounts(
+    accessible_accounts: &[String],
+    visible_accounts: &[String],
+    selected_account: Option<&str>,
+) -> Vec<String> {
+    let mut observed = Vec::new();
+
+    for account in accessible_accounts.iter().chain(visible_accounts.iter()) {
+        if !observed.iter().any(|existing| existing == account) {
+            observed.push(account.clone());
+        }
+    }
+
+    if let Some(selected_account) = selected_account {
+        if !observed.iter().any(|existing| existing == selected_account) {
+            observed.push(selected_account.to_string());
+        }
+    }
+
+    observed
+}
+
 fn contract_exchange(root: ContractRoot) -> &'static str {
     match root {
         ContractRoot::Mes | ContractRoot::Mnq => "CME",
@@ -832,12 +1042,8 @@ fn parse_contract_month(expiry: Option<&str>, contract_label: &str) -> Option<Co
     };
     let year_fragment = uppercase
         .split_whitespace()
-        .find_map(|segment| {
-            if segment.len() >= 2 && segment.chars().all(|candidate| candidate.is_ascii_digit()) {
-                Some(segment)
-            } else {
-                None
-            }
+        .find(|segment| {
+            segment.len() >= 2 && segment.chars().all(|candidate| candidate.is_ascii_digit())
         })?
         .chars()
         .take(2)
@@ -850,12 +1056,14 @@ fn parse_contract_month(expiry: Option<&str>, contract_label: &str) -> Option<Co
 #[cfg(test)]
 mod tests {
     use super::{
-        IbkrBrokerageAccountsResponse, IbkrHistoricalBar, IbkrLedgerEntry, ParsedOrderResponse,
-        contract_exchange, ibkr_history_period, ibkr_history_timestamp, parse_contract_month,
-        parse_order_response, parse_supported_paper_position,
+        IbkrBrokerageAccountsResponse, IbkrGatewayConfig, IbkrGatewayReadiness, IbkrHistoricalBar,
+        IbkrLedgerEntry, IbkrPortfolioAccount, IbkrTradingSession, ParsedOrderResponse,
+        contract_exchange, ibkr_history_period, ibkr_history_timestamp, normalize_optional_text,
+        parse_contract_month, parse_order_response, parse_supported_paper_position,
     };
     use tradebot_domain::{
         ContractId, ContractMonth, ContractRoot, InstrumentId, OrderSide, PositionSide, Timeframe,
+        TradingEnvironment,
     };
     use tradebot_engine::LiveDataRequest;
 
@@ -1039,5 +1247,89 @@ mod tests {
     fn maps_supported_contract_exchange() {
         assert_eq!(contract_exchange(ContractRoot::Mes), "CME");
         assert_eq!(contract_exchange(ContractRoot::Mnq), "CME");
+    }
+
+    #[test]
+    fn normalizes_optional_text_for_gateway_metadata() {
+        assert_eq!(
+            normalize_optional_text(Some("  DU123  ".to_string())),
+            Some("DU123".to_string())
+        );
+        assert_eq!(normalize_optional_text(Some("   ".to_string())), None);
+        assert_eq!(normalize_optional_text(None), None);
+    }
+
+    #[test]
+    fn probe_account_context_requires_account_evidence() {
+        let session =
+            IbkrTradingSession::new(IbkrGatewayConfig::default(), TradingEnvironment::Paper)
+                .expect("session");
+
+        let readiness = session
+            .probe_account_context(
+                &IbkrBrokerageAccountsResponse {
+                    accounts: Vec::new(),
+                    selected_account: None,
+                    is_paper: Some(true),
+                },
+                &[],
+            )
+            .expect_err("missing account evidence should not report ready");
+
+        assert_eq!(
+            readiness,
+            IbkrGatewayReadiness::AuthenticatedUnknownContext {
+                details: "IBKR authenticated, but the gateway did not return any account visibility or selection data.".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn probe_account_context_flags_configured_account_mismatch() {
+        let mut config = IbkrGatewayConfig::default();
+        config.account_id = Some("DU999".to_string());
+        let session = IbkrTradingSession::new(config, TradingEnvironment::Paper).expect("session");
+
+        let readiness = session
+            .probe_account_context(
+                &IbkrBrokerageAccountsResponse {
+                    accounts: vec!["DU111".to_string()],
+                    selected_account: Some("DU111".to_string()),
+                    is_paper: Some(true),
+                },
+                &[IbkrPortfolioAccount { account_id: "DU111".to_string() }],
+            )
+            .expect_err("configured account mismatch should not report ready");
+
+        assert_eq!(
+            readiness,
+            IbkrGatewayReadiness::AccountMismatch {
+                configured_account: "DU999".to_string(),
+                observed_accounts: vec!["DU111".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn probe_environment_mismatch_detects_live_login_for_paper_session() {
+        let session =
+            IbkrTradingSession::new(IbkrGatewayConfig::default(), TradingEnvironment::Paper)
+                .expect("session");
+
+        let readiness = session
+            .probe_environment_mismatch(&IbkrBrokerageAccountsResponse {
+                accounts: vec!["DU111".to_string()],
+                selected_account: Some("DU111".to_string()),
+                is_paper: Some(false),
+            })
+            .expect("wrong environment should be detected");
+
+        assert_eq!(
+            readiness,
+            IbkrGatewayReadiness::WrongEnvironment {
+                expected: TradingEnvironment::Paper,
+                actual: TradingEnvironment::Live,
+            }
+        );
     }
 }

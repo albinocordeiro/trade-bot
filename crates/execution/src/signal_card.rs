@@ -273,6 +273,7 @@ fn draw_chart_panel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_price_level(
     image: &mut RgbaImage,
     left: u32,
@@ -313,6 +314,7 @@ fn recent_bars(bars: &[Bar]) -> Vec<Bar> {
     bars[start..].to_vec()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_wrapped_text(
     image: &mut RgbaImage,
     text: &str,

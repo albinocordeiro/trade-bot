@@ -2,6 +2,7 @@ use crate::{cli::Command, config::AppConfig};
 use anyhow::Result;
 use tradebot_storage::SqliteRepository;
 
+mod ibkr;
 mod imports;
 mod optimization;
 mod paper;
@@ -68,5 +69,6 @@ pub fn run(command: Command, config: &AppConfig, repository: &SqliteRepository) 
             repository,
         ),
         Command::Paper { command } => paper::run_paper_command(command, config, repository),
+        Command::Ibkr { command } => ibkr::run_ibkr_command(command, config),
     }
 }
