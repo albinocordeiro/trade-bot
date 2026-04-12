@@ -250,6 +250,7 @@ pub(crate) fn readiness_detail(readiness: &IbkrGatewayReadiness) -> String {
                 "gateway reachable but session is not ready (authenticated={authenticated} connected={connected}{suffix})"
             )
         }
+        IbkrGatewayReadiness::BrokerageSessionInitRequired { details } => details.clone(),
         IbkrGatewayReadiness::AuthenticatedUnknownContext { details } => details.clone(),
         IbkrGatewayReadiness::WrongEnvironment { expected, actual } => format!(
             "gateway is authenticated to the '{}' environment but trade-bot expected '{}'",
@@ -271,9 +272,15 @@ pub(crate) fn readiness_next_step(readiness: &IbkrGatewayReadiness, login_url: &
         IbkrGatewayReadiness::Unreachable { .. } => {
             format!("Start the local IBKR Client Portal Gateway, then open {login_url}")
         }
+        IbkrGatewayReadiness::BrokerageSessionInitRequired { .. } => {
+            "Gateway login succeeded; retry paper start so trade-bot can initialize the brokerage session."
+                .to_string()
+        }
         IbkrGatewayReadiness::LoginRequired { .. }
         | IbkrGatewayReadiness::AuthenticatedUnknownContext { .. } => {
-            format!("Open {login_url} on this machine and sign in, then retry the command")
+            format!(
+                "Open {login_url} on this machine and sign in, then retry the command. If you already signed in, retry paper start so trade-bot can initialize the brokerage session."
+            )
         }
         IbkrGatewayReadiness::WrongEnvironment { expected, .. } => format!(
             "Sign in again at {login_url} using the correct '{}' account context",
@@ -306,7 +313,7 @@ mod tests {
         };
 
         assert!(readiness_detail(&readiness).contains("reauthentication required"));
-        assert!(readiness_next_step(&readiness, "https://localhost:5000").contains("sign in"));
+        assert!(readiness_next_step(&readiness, "https://localhost:5152").contains("sign in"));
     }
 
     #[test]
@@ -317,7 +324,7 @@ mod tests {
         };
 
         assert!(readiness_detail(&readiness).contains("expected 'paper'"));
-        assert!(readiness_next_step(&readiness, "https://localhost:5000").contains("paper"));
+        assert!(readiness_next_step(&readiness, "https://localhost:5152").contains("paper"));
     }
 
     #[test]

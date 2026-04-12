@@ -844,7 +844,7 @@ mod tests {
             kind: PaperTradingGatewayStatusKind::LoginRequired,
             status_label: "IBKR LOGIN REQUIRED".to_string(),
             detail: "gateway reachable but session is not ready".to_string(),
-            next_step: "Open https://localhost:5000 on this machine and sign in.".to_string(),
+            next_step: "Open https://localhost:5152 on this machine and sign in.".to_string(),
         };
         let lines = paper_trading_detail_lines(
             &session,
@@ -870,7 +870,7 @@ mod tests {
         assert!(rendered.contains("pos MNQM26 Long x1"));
         assert!(rendered.contains("Flow:"));
         assert!(rendered.contains("Runtime note:"));
-        assert!(rendered.contains("Open https://localhost:5000 on this machine and sign in."));
+        assert!(rendered.contains("Open https://localhost:5152 on this machine and sign in."));
     }
 
     #[test]

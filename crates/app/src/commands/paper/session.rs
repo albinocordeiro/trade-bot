@@ -105,7 +105,7 @@ pub(super) fn start_paper_trading_session(
     };
 
     let start_result = match probe_provider_readiness(config, &session) {
-        Ok(Some(readiness)) if !readiness.is_ready() => {
+        Ok(Some(readiness)) if readiness_blocks_session_start(&readiness) => {
             match format_retryable_start_message(config, &readiness) {
                 Ok(message) => {
                     record_retryable_start_block(repository, session_id, &message)?;
@@ -145,7 +145,11 @@ pub(super) fn start_paper_trading_session(
             }
             Err(error) => {
                 let message = error.to_string();
-                record_session_start_failure(repository, session_id, &message)?;
+                if is_retryable_provider_start_error(&session, &message) {
+                    record_retryable_start_block(repository, session_id, &message)?;
+                } else {
+                    record_session_start_failure(repository, session_id, &message)?;
+                }
                 Err(error)
             }
         },
@@ -195,6 +199,16 @@ fn record_retryable_start_block(
     Ok(())
 }
 
+fn readiness_blocks_session_start(readiness: &IbkrGatewayReadiness) -> bool {
+    matches!(
+        readiness,
+        IbkrGatewayReadiness::Unreachable { .. }
+            | IbkrGatewayReadiness::AuthenticatedUnknownContext { .. }
+            | IbkrGatewayReadiness::WrongEnvironment { .. }
+            | IbkrGatewayReadiness::AccountMismatch { .. }
+    )
+}
+
 fn format_retryable_start_message(
     config: &AppConfig,
     readiness: &IbkrGatewayReadiness,
@@ -205,7 +219,10 @@ fn format_retryable_start_message(
             "IBKR Client Portal Gateway is unreachable. Start the local gateway, open {login_url}, sign in on this machine, then retry."
         ),
         IbkrGatewayReadiness::LoginRequired { .. } => format!(
-            "IBKR Client Portal Gateway is reachable but not authenticated. Open {login_url}, sign in on this machine, then retry."
+            "IBKR Client Portal Gateway is reachable but not authenticated. Open {login_url}, sign in on this machine, then retry. If you already signed in, retry paper start so trade-bot can initialize the brokerage session."
+        ),
+        IbkrGatewayReadiness::BrokerageSessionInitRequired { details } => format!(
+            "IBKR gateway login succeeded, but the brokerage session still needs initialization: {details}. Retry paper start so trade-bot can initialize the brokerage session."
         ),
         IbkrGatewayReadiness::AuthenticatedUnknownContext { details } => format!(
             "IBKR authenticated, but trade-bot could not verify the account context yet: {details}. Open {login_url}, confirm the intended account context, then retry."
@@ -223,6 +240,14 @@ fn format_retryable_start_message(
             "IBKR gateway prerequisites are satisfied.".to_string()
         }
     })
+}
+
+fn is_retryable_provider_start_error(session: &StoredPaperTradingSession, message: &str) -> bool {
+    session.provider == TradingProvider::Ibkr
+        && (message.contains("IBKR Client Portal Gateway")
+            || message.contains("IBKR brokerage session")
+            || message.contains("/iserver/auth/")
+            || message.contains("sign in"))
 }
 
 pub(super) fn load_required_paper_session(
@@ -314,7 +339,8 @@ pub(super) fn stop_paper_trading_session(
 mod tests {
     use super::{
         create_paper_trading_session_from_optimized_strategy, format_retryable_start_message,
-        record_retryable_start_block, start_paper_trading_session, stop_paper_trading_session,
+        readiness_blocks_session_start, record_retryable_start_block, start_paper_trading_session,
+        stop_paper_trading_session,
     };
     use crate::config::AppConfig;
     use chrono::Utc;
@@ -459,6 +485,15 @@ mod tests {
 
         drop(repository);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn brokerage_init_required_does_not_block_session_start_gate() {
+        assert!(!readiness_blocks_session_start(
+            &IbkrGatewayReadiness::BrokerageSessionInitRequired {
+                details: "gateway login is valid".to_string(),
+            }
+        ));
     }
 
     fn sample_optimized_strategy_result(signature: &str) -> OptimizedStrategyResultRecord {

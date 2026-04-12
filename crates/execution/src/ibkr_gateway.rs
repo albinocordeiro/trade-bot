@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{TimeZone, Utc};
+use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -29,7 +30,7 @@ pub struct IbkrGatewayConfig {
 impl Default for IbkrGatewayConfig {
     fn default() -> Self {
         Self {
-            base_url: "https://localhost:5000/v1/api".to_string(),
+            base_url: "https://localhost:5152/v1/api".to_string(),
             account_id: None,
             operator_id: "tradebot".to_string(),
             roll_days_before_expiry: 8,
@@ -44,6 +45,7 @@ impl Default for IbkrGatewayConfig {
 pub enum IbkrGatewayReadiness {
     Unreachable { details: String },
     LoginRequired { authenticated: bool, connected: bool, message: Option<String> },
+    BrokerageSessionInitRequired { details: String },
     AuthenticatedUnknownContext { details: String },
     WrongEnvironment { expected: TradingEnvironment, actual: TradingEnvironment },
     AccountMismatch { configured_account: String, observed_accounts: Vec<String> },
@@ -55,6 +57,7 @@ impl IbkrGatewayReadiness {
         match self {
             Self::Unreachable { .. } => "unreachable",
             Self::LoginRequired { .. } => "login_required",
+            Self::BrokerageSessionInitRequired { .. } => "brokerage_session_init_required",
             Self::AuthenticatedUnknownContext { .. } => "authenticated_unknown_context",
             Self::WrongEnvironment { .. } => "wrong_environment",
             Self::AccountMismatch { .. } => "account_mismatch",
@@ -77,6 +80,7 @@ impl IbkrTradingSession {
     pub fn new(config: IbkrGatewayConfig, environment: TradingEnvironment) -> Result<Self> {
         let client = Client::builder()
             .danger_accept_invalid_certs(config.accept_invalid_tls)
+            .http1_only()
             .timeout(Duration::from_secs(config.request_timeout_seconds.max(1)))
             .build()
             .context("could not build IBKR gateway HTTP client")?;
@@ -115,6 +119,18 @@ impl IbkrTradingSession {
             .with_context(|| format!("POST {path} returned an unexpected response body"))
     }
 
+    fn post_empty<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
+        self.client
+            .post(self.endpoint(path))
+            .body(String::new())
+            .send()
+            .with_context(|| format!("POST {path} failed"))?
+            .error_for_status()
+            .with_context(|| format!("POST {path} returned an error status"))?
+            .json::<T>()
+            .with_context(|| format!("POST {path} returned an unexpected response body"))
+    }
+
     fn post_value<B: serde::Serialize>(&self, path: &str, body: &B) -> Result<Value> {
         self.client
             .post(self.endpoint(path))
@@ -127,9 +143,41 @@ impl IbkrTradingSession {
             .with_context(|| format!("POST {path} returned an unexpected response body"))
     }
 
+    fn post_empty_value(&self, path: &str) -> Result<Value> {
+        self.client
+            .post(self.endpoint(path))
+            .body(String::new())
+            .send()
+            .with_context(|| format!("POST {path} failed"))?
+            .error_for_status()
+            .with_context(|| format!("POST {path} returned an error status"))?
+            .json::<Value>()
+            .with_context(|| format!("POST {path} returned an unexpected response body"))
+    }
+
     fn auth_status(&self) -> Result<IbkrAuthStatus> {
-        self.get_json("/iserver/auth/status")
-            .or_else(|_| self.post_json("/iserver/auth/status", &serde_json::json!({})))
+        self.get_json("/iserver/auth/status").or_else(|_| self.post_empty("/iserver/auth/status"))
+    }
+
+    fn sso_validate_has_valid_login(&self) -> bool {
+        self.get_json::<Value>("/sso/validate").ok().is_some_and(|value| {
+            value.get("RESULT").and_then(Value::as_bool).unwrap_or(false)
+                || value.get("EXPIRES").and_then(Value::as_u64).is_some_and(|expiry| expiry > 0)
+        })
+    }
+
+    fn tickle_has_gateway_session(&self) -> bool {
+        self.post_empty_value("/tickle").ok().is_some_and(|value| {
+            value
+                .get("session")
+                .and_then(Value::as_str)
+                .is_some_and(|session| !session.trim().is_empty())
+                || value.get("ssoExpires").and_then(Value::as_u64).is_some_and(|expiry| expiry > 0)
+        })
+    }
+
+    fn has_valid_gateway_login(&self) -> bool {
+        self.sso_validate_has_valid_login() || self.tickle_has_gateway_session()
     }
 
     fn initialize_brokerage_session(&self) -> Result<IbkrAuthStatus> {
@@ -194,15 +242,36 @@ impl IbkrTradingSession {
         let auth_status = match self.auth_status() {
             Ok(status) => status,
             Err(error) => {
+                if let Some(status) = auth_status_http_status(&error) {
+                    if self.has_valid_gateway_login() {
+                        return IbkrGatewayReadiness::BrokerageSessionInitRequired {
+                            details: format!(
+                                "gateway login is valid, but the IBKR brokerage session still needs initialization (auth status {})",
+                                status.as_u16()
+                            ),
+                        };
+                    }
+                }
+                if let Some(readiness) = readiness_from_auth_status_error(&error) {
+                    return readiness;
+                }
                 return IbkrGatewayReadiness::Unreachable { details: format!("{error:#}") };
             }
         };
 
         if !auth_status.authenticated || !auth_status.connected {
-            return IbkrGatewayReadiness::LoginRequired {
-                authenticated: auth_status.authenticated,
-                connected: auth_status.connected,
-                message: normalize_optional_text(auth_status.message),
+            return if self.has_valid_gateway_login() {
+                IbkrGatewayReadiness::BrokerageSessionInitRequired {
+                    details:
+                        "gateway login is valid, but the IBKR brokerage session still needs initialization"
+                            .to_string(),
+                }
+            } else {
+                IbkrGatewayReadiness::LoginRequired {
+                    authenticated: auth_status.authenticated,
+                    connected: auth_status.connected,
+                    message: normalize_optional_text(auth_status.message),
+                }
             };
         }
 
@@ -338,14 +407,39 @@ impl IbkrTradingSession {
     }
 
     fn ensure_authenticated(&self) -> Result<IbkrAuthStatus> {
-        let initial_status = self.auth_status()?;
+        let initial_status = match self.auth_status() {
+            Ok(status) => status,
+            Err(error) => {
+                if auth_status_http_status(&error).is_some_and(|status| {
+                    status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
+                }) {
+                    let refreshed_status = self.initialize_brokerage_session()?;
+                    if refreshed_status.authenticated && refreshed_status.connected {
+                        return Ok(refreshed_status);
+                    }
+
+                    bail!(
+                        "IBKR brokerage session is not authenticated: {}",
+                        refreshed_status
+                            .message
+                            .as_deref()
+                            .filter(|message| !message.is_empty())
+                            .unwrap_or(
+                                "open the local Client Portal Gateway, finish login, then retry so the brokerage session can initialize"
+                            )
+                    );
+                }
+
+                return Err(error);
+            }
+        };
         if initial_status.authenticated && initial_status.connected {
             return Ok(initial_status);
         }
 
-        if !initial_status.connected {
+        if !initial_status.connected && !self.has_valid_gateway_login() {
             bail!(
-                "IBKR Client Portal Gateway is not connected. Launch the gateway, open localhost:5000, and sign in first."
+                "IBKR Client Portal Gateway is not connected. Launch the gateway, open localhost:5152, and sign in first."
             );
         }
 
@@ -970,6 +1064,34 @@ fn merge_observed_accounts(
     observed
 }
 
+fn readiness_from_auth_status_error(error: &anyhow::Error) -> Option<IbkrGatewayReadiness> {
+    let status = auth_status_http_status(error)?;
+
+    readiness_from_auth_status_http_status(status)
+}
+
+fn auth_status_http_status(error: &anyhow::Error) -> Option<StatusCode> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status))
+}
+
+fn readiness_from_auth_status_http_status(status: StatusCode) -> Option<IbkrGatewayReadiness> {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            Some(IbkrGatewayReadiness::LoginRequired {
+                authenticated: false,
+                connected: true,
+                message: Some(format!(
+                    "gateway reachable, but login is still required ({})",
+                    status.as_u16()
+                )),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn contract_exchange(root: ContractRoot) -> &'static str {
     match root {
         ContractRoot::Mes | ContractRoot::Mnq => "CME",
@@ -1060,7 +1182,9 @@ mod tests {
         IbkrLedgerEntry, IbkrPortfolioAccount, IbkrTradingSession, ParsedOrderResponse,
         contract_exchange, ibkr_history_period, ibkr_history_timestamp, normalize_optional_text,
         parse_contract_month, parse_order_response, parse_supported_paper_position,
+        readiness_from_auth_status_http_status,
     };
+    use reqwest::StatusCode;
     use tradebot_domain::{
         ContractId, ContractMonth, ContractRoot, InstrumentId, OrderSide, PositionSide, Timeframe,
         TradingEnvironment,
@@ -1329,6 +1453,21 @@ mod tests {
             IbkrGatewayReadiness::WrongEnvironment {
                 expected: TradingEnvironment::Paper,
                 actual: TradingEnvironment::Live,
+            }
+        );
+    }
+
+    #[test]
+    fn auth_status_forbidden_maps_to_login_required() {
+        let readiness = readiness_from_auth_status_http_status(StatusCode::FORBIDDEN)
+            .expect("forbidden should still be treated as login required");
+
+        assert_eq!(
+            readiness,
+            IbkrGatewayReadiness::LoginRequired {
+                authenticated: false,
+                connected: true,
+                message: Some("gateway reachable, but login is still required (403)".to_string()),
             }
         );
     }

@@ -517,7 +517,7 @@ mod tests {
             kind: PaperTradingGatewayStatusKind::LoginRequired,
             status_label: "IBKR LOGIN REQUIRED".to_string(),
             detail: "gateway reachable but login is still required".to_string(),
-            next_step: "Open https://localhost:5000 and sign in.".to_string(),
+            next_step: "Open https://localhost:5152 and sign in.".to_string(),
         }
     }
 

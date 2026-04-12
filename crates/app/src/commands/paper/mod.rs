@@ -323,6 +323,9 @@ fn gateway_summary_from_readiness(
         IbkrGatewayReadiness::LoginRequired { .. } => {
             (PaperTradingGatewayStatusKind::LoginRequired, "IBKR LOGIN REQUIRED")
         }
+        IbkrGatewayReadiness::BrokerageSessionInitRequired { .. } => {
+            (PaperTradingGatewayStatusKind::UnknownContext, "IBKR BROKERAGE INIT")
+        }
         IbkrGatewayReadiness::AuthenticatedUnknownContext { .. } => {
             (PaperTradingGatewayStatusKind::UnknownContext, "IBKR VERIFY CONTEXT")
         }
@@ -386,11 +389,11 @@ mod tests {
                 expected: TradingEnvironment::Paper,
                 actual: TradingEnvironment::Live,
             },
-            "https://localhost:5000",
+            "https://localhost:5152",
         );
 
         assert_eq!(summary.kind, PaperTradingGatewayStatusKind::Mismatch);
         assert_eq!(summary.status_label, "IBKR CONTEXT MISMATCH");
-        assert!(summary.next_step.contains("https://localhost:5000"));
+        assert!(summary.next_step.contains("https://localhost:5152"));
     }
 }

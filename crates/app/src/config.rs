@@ -180,7 +180,7 @@ pub struct IbkrConfig {
 impl Default for IbkrConfig {
     fn default() -> Self {
         Self {
-            gateway_base_url: "https://localhost:5000/v1/api".to_string(),
+            gateway_base_url: "https://localhost:5152/v1/api".to_string(),
             account_id: None,
             operator_id: "tradebot".to_string(),
             accept_invalid_tls: true,

@@ -16,7 +16,7 @@ IBKR OAuth or any IBKR API-key flow.
 
 ## What the app expects
 
-The current app talks to the local Client Portal Gateway over HTTPS on `https://localhost:5000`.
+The current app talks to the local Client Portal Gateway over HTTPS on `https://localhost:5152`.
 
 That means the supported auth flow today is:
 
@@ -77,7 +77,7 @@ Example:
 
 ```toml
 [ibkr]
-gateway_base_url = "https://localhost:5000/v1/api"
+gateway_base_url = "https://localhost:5152/v1/api"
 operator_id = "tradebot"
 accept_invalid_tls = true
 request_timeout_seconds = 10
@@ -102,7 +102,7 @@ Notes:
 - `accept_invalid_tls = true` is usually correct for the local gateway certificate.
 - `account_id` is optional if the gateway exposes only the intended paper account.
 - trade-bot derives the login URL from the gateway origin, so
-  `https://localhost:5000/v1/api` becomes `https://localhost:5000`.
+  `https://localhost:5152/v1/api` becomes `https://localhost:5152`.
 - `gateway_command` and related launcher settings are optional. If unset, `ibkr start` will tell
   you to launch the gateway yourself.
 - `open_login_browser` only controls a best-effort browser launch after printing the URL. Failed
